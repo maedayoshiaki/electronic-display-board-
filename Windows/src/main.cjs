@@ -149,6 +149,20 @@ async function start() {
           if (!picker.open) return;
           clearTimeout(timeout);
           observer.disconnect();
+          const order = document.querySelector('#color-order');
+          if (order.options.length !== 6 || !document.querySelector('#test-colors')) {
+            reject(new Error('Color-order settings are missing'));
+            return;
+          }
+          const previous = order.value;
+          order.value = 'BGR';
+          order.dispatchEvent(new Event('change'));
+          if (localStorage.getItem('panel-color-order') !== 'BGR') {
+            reject(new Error('Color-order setting was not saved'));
+            return;
+          }
+          order.value = previous;
+          order.dispatchEvent(new Event('change'));
           document.querySelector('#cancel-usb').click();
           resolve();
         });

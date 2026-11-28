@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, resizeGrid, stampGrid,
+  decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, resizeGrid, rgbTestFrame, stampGrid,
 } from '../src/model.mjs';
 import { checksum, packPixels, sendFrames } from '../src/serial.mjs';
 
@@ -75,8 +75,37 @@ test('sends the legacy RGB frame and the RGB565 blink sequence accepted by the f
       async readLine() { const value = reply; reply = null; return value; },
     };
     const frames = animated ? [frame(red, 600), frame(blank, 250)] : [frame(red)];
-    await sendFrames(link, frames, 64, false);
+    await sendFrames(link, frames, 64, 'RGB');
     assert.equal(count, frames.length);
     assert.equal(committed, animated);
   }
+});
+
+test('corrects each physical channel order for both USB frame formats', () => {
+  const desired = grid(3, 1);
+  desired.pixels.splice(0, 3, 0xff0000, 0x00ff00, 0x0000ff);
+  for (const order of ['RGB', 'RBG', 'GRB', 'GBR', 'BRG', 'BGR']) {
+    for (const animated of [false, true]) {
+      const bytes = packPixels(desired, animated, order);
+      const actual = desired.pixels.map((_, index) => {
+        const offset = index * (animated ? 2 : 3);
+        const rgb565 = bytes[offset] | (bytes[offset + 1] << 8);
+        const physical = animated
+          ? [rgb565 & 0xf800, rgb565 & 0x07e0, rgb565 & 31]
+          : bytes.slice(offset, offset + 3);
+        return ['R', 'G', 'B'].reduce((rgb, color, lane) =>
+          rgb | (physical[order.indexOf(color)] ? 255 << (16 - lane * 8) : 0), 0);
+      });
+      assert.deepEqual(actual, desired.pixels, `${order}, animated=${animated}`);
+    }
+  }
+  assert.deepEqual([...packPixels({ pixels: [0x5abfff] }, false, 'BGR')], [255, 191, 90]);
+});
+
+test('creates a 64 × 64 color test with pure red, green and blue from the left', () => {
+  const { grid: sample } = rgbTestFrame();
+  assert.equal(sample.width, 64);
+  assert.equal(sample.height, 64);
+  assert.deepEqual([10, 28, 50].map(x => sample.pixels[32 * 64 + x]), [0xff0000, 0x00ff00, 0x0000ff]);
+  assert.equal(sample.pixels[32 * 64 + 22], 0);
 });

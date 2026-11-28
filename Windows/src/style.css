@@ -78,7 +78,7 @@ dialog { border: 1px solid var(--line); border-radius: 12px; padding: 20px; min-
 dialog::backdrop { background: #12203465; }
 dialog h2 { font-size: 17px; margin-bottom: 13px; }
 dialog label { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
-#ports, #brightness { flex: 1; min-width: 132px; }
-.check { white-space: nowrap; }
+#ports, #brightness, #color-order { flex: 1; min-width: 132px; }
+.dialog-hint { font-size: 12px; color: var(--muted); max-width: 320px; }
 .dialog-actions { margin-top: 16px; justify-content: flex-end; }
 .hidden-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

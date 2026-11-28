@@ -11,6 +11,17 @@ export function frame(grid, milliseconds = defaultDuration) {
   return { grid, milliseconds };
 }
 
+export function rgbTestFrame() {
+  const sample = grid(64, 64);
+  for (const [column, color] of [0xff0000, 0x00ff00, 0x0000ff].entries()) {
+    const left = 5 + column * 19;
+    for (let row = 24; row < 40; row++) {
+      sample.pixels.fill(color, row * 64 + left, row * 64 + left + 16);
+    }
+  }
+  return frame(sample);
+}
+
 export const validInteger = (value, min, max) =>
   Number.isInteger(value) && value >= min && value <= max;
 

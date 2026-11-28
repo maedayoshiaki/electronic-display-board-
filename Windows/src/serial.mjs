@@ -1,4 +1,12 @@
 const encoder = new TextEncoder();
+const channelShifts = Object.freeze({
+  RGB: [16, 8, 0],
+  RBG: [16, 0, 8],
+  GRB: [8, 16, 0],
+  GBR: [8, 0, 16],
+  BRG: [0, 16, 8],
+  BGR: [0, 8, 16],
+});
 
 export function checksum(bytes) {
   let crc = 0xffffffff;
@@ -11,13 +19,26 @@ export function checksum(bytes) {
   return ((crc ^ 0xffffffff) >>> 0).toString(16).toUpperCase().padStart(8, '0');
 }
 
-export function packPixels(grid, animated) {
-  if (!animated) return Uint8Array.from(grid.pixels.flatMap(rgb => [rgb >> 16, rgb >> 8, rgb]));
-  const bytes = new Uint8Array(grid.pixels.length * 2);
+export function packPixels(grid, animated, order = 'RGB') {
+  if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  // The order names the physical colors produced by the board's R, G and B signals.
+  const [first, second, third] = channelShifts[order];
+  const stride = animated ? 2 : 3;
+  const bytes = new Uint8Array(grid.pixels.length * stride);
   for (const [index, rgb] of grid.pixels.entries()) {
-    const value = ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x07e0) | ((rgb >> 3) & 0x001f);
-    bytes[index * 2] = value;
-    bytes[index * 2 + 1] = value >> 8;
+    const red = (rgb >> first) & 255;
+    const green = (rgb >> second) & 255;
+    const blue = (rgb >> third) & 255;
+    const offset = index * stride;
+    if (animated) {
+      const value = ((red >> 3) << 11) | ((green >> 2) << 5) | (blue >> 3);
+      bytes[offset] = value;
+      bytes[offset + 1] = value >> 8;
+    } else {
+      bytes[offset] = red;
+      bytes[offset + 1] = green;
+      bytes[offset + 2] = blue;
+    }
   }
   return bytes;
 }
@@ -33,10 +54,10 @@ function checkError(line, version) {
   throw new Error(errors[line.split(' ').at(-1)] ?? `制御基板の応答: ${line}`);
 }
 
-export async function sendFrames(link, frames, brightness, swapGreenBlue, progress = () => {}) {
+export async function sendFrames(link, frames, brightness, order, progress = () => {}) {
   const animated = frames.length > 1;
   const version = animated ? 'LED64/2' : 'LED64/1';
-  const swap = swapGreenBlue ? 1 : 0;
+  if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
   const deadline = performance.now() + 5000;
   let ready = false;
   while (!ready && performance.now() < deadline) {
@@ -72,21 +93,21 @@ export async function sendFrames(link, frames, brightness, swapGreenBlue, progre
   }
 
   if (!animated) {
-    const bytes = packPixels(frames[0].grid, false);
+    const bytes = packPixels(frames[0].grid, false, order);
     const crc = checksum(bytes);
-    await exchange(`FRAME ${crc} ${brightness} ${swap}`, `OK ${crc}`, bytes);
+    await exchange(`FRAME ${crc} ${brightness} 0`, `OK ${crc}`, bytes);
     return;
   }
-  await exchange(`BEGIN ${frames.length} ${brightness} ${swap}`, 'OPEN');
+  await exchange(`BEGIN ${frames.length} ${brightness} 0`, 'OPEN');
   for (const [index, item] of frames.entries()) {
-    const bytes = packPixels(item.grid, true);
+    const bytes = packPixels(item.grid, true, order);
     await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
     progress(index + 1, frames.length);
   }
   await exchange('COMMIT', `OK ${frames.length}`);
 }
 
-export async function writePanel(port, frames, brightness, swap, progress) {
+export async function writePanel(port, frames, brightness, order, progress) {
   await port.open({ baudRate: 115200, bufferSize: 16384 });
   const reader = port.readable.getReader();
   const writer = port.writable.getWriter();
@@ -147,7 +168,7 @@ export async function writePanel(port, frames, brightness, swap, progress) {
   };
 
   try {
-    await sendFrames(link, frames, brightness, swap, progress);
+    await sendFrames(link, frames, brightness, order, progress);
   } finally {
     await reader.cancel().catch(() => {});
     await receive;

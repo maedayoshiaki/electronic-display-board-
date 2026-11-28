@@ -96,8 +96,22 @@
     <h2>ESP32-LEDPROに書き込む</h2>
     <label>USBポート <select id="ports"></select></label>
     <label class="field">明るさ <input id="brightness" type="range" min="8" max="128" value="64"> <output id="brightness-value">25%</output></label>
-    <label class="check"><input id="swap" type="checkbox"> 緑と青を入れ替える</label>
-    <div class="dialog-actions"><button id="cancel-usb">キャンセル</button><button id="confirm-usb" class="primary">書き込む</button></div>
+    <label>パネルの色順
+      <select id="color-order">
+        <option value="RGB">赤・緑・青 (RGB)</option>
+        <option value="RBG">赤・青・緑 (RBG)</option>
+        <option value="GRB">緑・赤・青 (GRB)</option>
+        <option value="GBR">緑・青・赤 (GBR)</option>
+        <option value="BRG">青・赤・緑 (BRG)</option>
+        <option value="BGR">青・緑・赤 (BGR)</option>
+      </select>
+    </label>
+    <p class="dialog-hint">見本は補正なしで書き込みます。掲示板に見えた色を左から順に選び、作品を書き込んでください。</p>
+    <div class="dialog-actions">
+      <button id="cancel-usb">キャンセル</button>
+      <button id="test-colors">RGB見本を書き込む</button>
+      <button id="confirm-usb" class="primary">書き込む</button>
+    </div>
   </dialog>
   <dialog id="size-dialog">
     <form id="size-form">

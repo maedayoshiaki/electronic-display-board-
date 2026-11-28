@@ -1,6 +1,6 @@
 import {
   amber, decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid,
-  maxDuration, maxFrames, resizeGrid, stampGrid, validInteger, validSize,
+  maxDuration, maxFrames, resizeGrid, rgbTestFrame, stampGrid, validInteger, validSize,
 } from './model.mjs';
 import { loadImage, loadMedia, paintGrid, textGrid } from './media.mjs';
 import { writePanel } from './serial.mjs';
@@ -18,6 +18,7 @@ let playing = false;
 let playbackID = 0;
 let sending = false;
 let usbRequest;
+let sendingColorTest = false;
 let state = { frames: [frame(experiment(64, 64))], selected: 0 };
 
 const current = () => state.frames[state.selected];
@@ -351,6 +352,16 @@ $('size-form').onsubmit = event => {
 };
 
 const usbDialog = $('usb-dialog');
+const colorOrder = $('color-order');
+const savedOrder = localStorage.getItem('panel-color-order');
+if ([...colorOrder.options].some(option => option.value === savedOrder)) colorOrder.value = savedOrder;
+colorOrder.onchange = () => localStorage.setItem('panel-color-order', colorOrder.value);
+
+function updateUsbActions() {
+  $('confirm-usb').disabled = !$('ports').value;
+  $('test-colors').disabled = !$('ports').value;
+}
+
 window.board.onPortChoices(({ request, ports }) => {
   const select = $('ports');
   const previous = select.value;
@@ -360,7 +371,7 @@ window.board.onPortChoices(({ request, ports }) => {
   if (ports.length > 1) select.add(new Option('ポートを選択', ''));
   for (const port of ports) select.add(new Option(port.label, port.id));
   if (ports.some(port => port.id === previous)) select.value = previous;
-  $('confirm-usb').disabled = !select.value;
+  updateUsbActions();
   if (!usbDialog.open) usbDialog.showModal();
 });
 function choosePort(id = '') {
@@ -369,10 +380,14 @@ function choosePort(id = '') {
   usbRequest = undefined;
   usbDialog.close();
 }
-$('ports').onchange = () => { $('confirm-usb').disabled = !$('ports').value; };
+$('ports').onchange = updateUsbActions;
 $('cancel-usb').onclick = () => choosePort();
 usbDialog.oncancel = event => { event.preventDefault(); choosePort(); };
 $('confirm-usb').onclick = () => choosePort($('ports').value);
+$('test-colors').onclick = () => {
+  sendingColorTest = true;
+  choosePort($('ports').value);
+};
 $('brightness').oninput = () => {
   $('brightness-value').textContent = `${Math.round(Number($('brightness').value) / 255 * 100)}%`;
 };
@@ -380,13 +395,19 @@ $('send').onclick = async () => {
   if (sending || current().grid.width !== 64 || current().grid.height !== 64) return;
   const { frames } = state;
   sending = true;
+  sendingColorTest = false;
   updateActions(64, 64);
   try {
     const port = await navigator.serial.requestPort();
     report(`掲示板に書き込み中（${frames.length}フレーム）…`);
-    await writePanel(port, frames, Number($('brightness').value), $('swap').checked,
-      (sent, total) => report(`掲示板に書き込み中  ${sent} / ${total} フレーム`));
-    report('掲示板に表示を保存しました');
+    if (sendingColorTest) {
+      await writePanel(port, [rgbTestFrame()], Number($('brightness').value), 'RGB');
+      report('RGB見本を書き込みました。掲示板の左からの色順を確認してください');
+    } else {
+      await writePanel(port, frames, Number($('brightness').value), colorOrder.value,
+        (sent, total) => report(`掲示板に書き込み中  ${sent} / ${total} フレーム`));
+      report('掲示板に表示を保存しました');
+    }
   } catch (error) {
     if (error.name === 'NotFoundError') report('USBポートの選択をキャンセルしました');
     else report(error.message, true);
