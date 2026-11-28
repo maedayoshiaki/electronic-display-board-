@@ -117,20 +117,38 @@ struct DotGrid: Codable, Equatable, Sendable {
         return image
     }
 
-    static func image(from url: URL, width: Int, height: Int) throws -> DotGrid {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceThumbnailMaxPixelSize: max(width, height) * 4
-              ] as CFDictionary) else { throw BoardError.invalidImage }
-        return try Self.image(image, width: width, height: height)
+    static func imageAsset(from url: URL) throws -> DotGrid {
+        try imageAsset(from: CGImageSourceCreateWithURL(url as CFURL, nil))
     }
 
-    static func image(_ image: CGImage, width: Int, height: Int) throws -> DotGrid {
+    static func imageAsset(from data: Data) throws -> DotGrid {
+        try imageAsset(from: CGImageSourceCreateWithData(data as CFData, nil))
+    }
+
+    private static func imageAsset(from source: CGImageSource?) throws -> DotGrid {
+        guard let source, let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Self.columns.upperBound * 2
+        ] as CFDictionary) else { throw BoardError.invalidImage }
+        let scale = min(
+            1, CGFloat(Self.columns.upperBound) / CGFloat(image.width),
+            CGFloat(Self.rows.upperBound) / CGFloat(image.height)
+        )
+        return try Self.image(
+            image, width: max(1, Int((CGFloat(image.width) * scale).rounded())),
+            height: max(1, Int((CGFloat(image.height) * scale).rounded()))
+        )
+    }
+
+    static func image(
+        _ image: CGImage, width: Int, height: Int,
+        scalePercent: Int = 100, offsetX: Int = 0, offsetY: Int = 0
+    ) throws -> DotGrid {
         let scale = min(CGFloat(width) / CGFloat(image.width), CGFloat(height) / CGFloat(image.height))
-        let imageWidth = min(width, max(1, Int((CGFloat(image.width) * scale).rounded())))
-        let imageHeight = min(height, max(1, Int((CGFloat(image.height) * scale).rounded())))
+            * CGFloat(scalePercent) / 100
+        let imageWidth = max(1, Int((CGFloat(image.width) * scale).rounded()))
+        let imageHeight = max(1, Int((CGFloat(image.height) * scale).rounded()))
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
         try rgba.withUnsafeMutableBytes { buffer in
             guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -143,9 +161,9 @@ struct DotGrid: Codable, Equatable, Sendable {
                 throw BoardError.invalidImage
             }
             context.interpolationQuality = scale < 1 ? .high : .none
-            let top = (height - imageHeight) / 2
+            let top = (height - imageHeight) / 2 + offsetY
             context.draw(image, in: CGRect(
-                x: (width - imageWidth) / 2, y: height - top - imageHeight,
+                x: (width - imageWidth) / 2 + offsetX, y: height - top - imageHeight,
                 width: imageWidth, height: imageHeight
             ))
         }
@@ -161,23 +179,38 @@ struct DotGrid: Codable, Equatable, Sendable {
     ) -> DotGrid? {
         let value = String(string.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
         guard !value.isEmpty else { return nil }
+        let rows = value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
 
         for size in stride(from: min(fontSize, maxHeight), through: 1, by: -1) {
             let font = NSFont(name: "HiraginoSans-W6", size: CGFloat(size))
                 ?? NSFont.systemFont(ofSize: CGFloat(size), weight: .semibold)
-            let line = CTLineCreateWithAttributedString(NSAttributedString(
-                string: value, attributes: [.font: font, .foregroundColor: NSColor.white]
-            ))
-            let bounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds).integral
-            guard !bounds.isEmpty, bounds.width <= CGFloat(maxWidth),
-                  bounds.height <= CGFloat(maxHeight) else { continue }
-            let width = Int(bounds.width), height = Int(bounds.height)
+            let lines = rows.map { row in
+                CTLineCreateWithAttributedString(NSAttributedString(
+                    string: String(row), attributes: [.font: font, .foregroundColor: NSColor.white]
+                ))
+            }
+            let bounds = lines.map { CTLineGetBoundsWithOptions($0, .useGlyphPathBounds).integral }
+            let visible = bounds.indices.filter { !bounds[$0].isEmpty }
+            guard let last = visible.last else { return nil }
+            let width = Int(visible.map { bounds[$0].width }.max() ?? 0)
+            let rowHeight = ceil(font.ascender - font.descender + max(font.leading, 0))
+            func baseline(_ index: Int) -> CGFloat { CGFloat(last - index) * rowHeight }
+            let top = visible.map { baseline($0) + bounds[$0].maxY }.max() ?? 0
+            let bottom = visible.map { baseline($0) + bounds[$0].minY }.min() ?? 0
+            let height = Int(top - bottom)
+            guard width > 0, height > 0, width <= maxWidth, height <= maxHeight else { continue }
             var gray = [UInt8](repeating: 0, count: width * height)
             let rendered = gray.withUnsafeMutableBytes { buffer -> Bool in
                 guard let context = grayContext(buffer, width: width, height: height) else { return false }
                 context.setShouldSmoothFonts(false)
-                context.textPosition = CGPoint(x: -bounds.minX, y: -bounds.minY)
-                CTLineDraw(line, context)
+                for index in visible {
+                    let box = bounds[index]
+                    context.textPosition = CGPoint(
+                        x: floor((CGFloat(width) - box.width) / 2) - box.minX,
+                        y: baseline(index) - bottom
+                    )
+                    CTLineDraw(lines[index], context)
+                }
                 return true
             }
             guard rendered else { return nil }

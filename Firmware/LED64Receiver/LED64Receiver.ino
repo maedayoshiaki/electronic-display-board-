@@ -7,6 +7,7 @@ constexpr int kWidth = 64;
 constexpr int kHeight = 64;
 constexpr size_t kFrameBytes = kWidth * kHeight * 3;
 constexpr size_t kAnimationFrameBytes = kWidth * kHeight * 2;
+constexpr size_t kLiveFrameBytes = kWidth * kHeight;
 constexpr size_t kAnimationHeaderBytes = 8;
 constexpr unsigned int kMaxFrames = 96;
 constexpr char kFramePath[] = "/led64-v1.bin";
@@ -15,7 +16,7 @@ constexpr char kAnimationPath[] = "/scene.bin";
 constexpr char kAnimationTemp[] = "/scene.tmp";
 constexpr uint8_t kAnimationMagic[] = {'L', 'E', 'D', '2'};
 
-enum class Reception { none, still, animation };
+enum class Reception { none, still, animation, live };
 
 MatrixPanel_I2S_DMA* matrix = nullptr;
 bool panelReady = false;
@@ -46,6 +47,10 @@ unsigned int playingIndex = 0;
 bool playingSwap = false;
 unsigned long nextFrameTime = 0;
 uint8_t playbackPixels[kAnimationFrameBytes];
+bool liveActive = false;
+bool liveSwap = false;
+size_t livePacketBytes = 0;
+unsigned long liveActivity = 0;
 
 uint32_t checksum(const uint8_t* bytes, size_t count) {
   uint32_t crc = 0xFFFFFFFF;
@@ -164,6 +169,61 @@ void beginReception(Reception kind, uint32_t crc) {
   receptionStarted = millis();
 }
 
+void restoreSavedDisplay() {
+  hasFrame = storageReady && readFrame();
+  if (playSavedAnimation()) return;
+  if (hasFrame) {
+    showFrame();
+  } else {
+    matrix->clearScreen();
+    matrix->flipDMABuffer();
+  }
+}
+
+void stopLive() {
+  if (!liveActive) return;
+  liveActive = false;
+  if (receiving == Reception::live) receiving = Reception::none;
+  restoreSavedDisplay();
+}
+
+void handleLiveCommand() {
+  if (strcmp(command, "LED64/3 PING") == 0) {
+    Serial.println(panelReady ? "LED64/3 READY 64 64 STREAM" : "LED64/3 ERROR PANEL");
+    return;
+  }
+  if (strcmp(command, "LED64/3 STOP") == 0) {
+    stopLive();
+    Serial.println("LED64/3 STOPPED");
+    return;
+  }
+  if (!panelReady) {
+    Serial.println("LED64/3 ERROR PANEL");
+    return;
+  }
+
+  unsigned int requestedBrightness, requestedSwap, size;
+  unsigned long crc;
+  char extra;
+  if (sscanf(command, "LED64/3 START %u %u %c", &requestedBrightness, &requestedSwap, &extra) == 2 &&
+      requestedBrightness >= 8 && requestedBrightness <= 128 && requestedSwap <= 1) {
+    discardDraft();
+    playing.close();
+    matrix->setBrightness8(requestedBrightness);
+    liveSwap = requestedSwap;
+    liveActive = true;
+    liveActivity = millis();
+    Serial.println("LED64/3 OPEN");
+  } else if (liveActive && sscanf(command, "LED64/3 FRAME %u %8lx %c", &size, &crc, &extra) == 2 &&
+             size > 0 && size <= kLiveFrameBytes && size % 2 == 0) {
+    livePacketBytes = size;
+    liveActivity = millis();
+    beginReception(Reception::live, static_cast<uint32_t>(crc));
+  } else {
+    Serial.println("LED64/3 ERROR COMMAND");
+  }
+}
+
 void handleAnimationCommand() {
   if (strcmp(command, "LED64/2 PING") == 0) {
     if (!panelReady) Serial.println("LED64/2 ERROR PANEL");
@@ -221,6 +281,14 @@ void handleAnimationCommand() {
 }
 
 void handleCommand() {
+  if (strncmp(command, "LED64/3 ", 8) == 0) {
+    handleLiveCommand();
+    return;
+  }
+  if (liveActive && strcmp(command, "LED64/1 PING") != 0 && strcmp(command, "LED64/2 PING") != 0) {
+    Serial.println("LED64/3 ERROR LIVE");
+    return;
+  }
   if (strncmp(command, "LED64/2 ", 8) == 0) {
     handleAnimationCommand();
     return;
@@ -290,6 +358,44 @@ void finishAnimationFrame() {
   draftActivity = millis();
   Serial.printf("LED64/2 STORED %u\n", ++writtenFrames);
 }
+
+void finishLiveFrame() {
+  receiving = Reception::none;
+  if (checksum(frame, livePacketBytes) != expectedCRC) {
+    Serial.println("LED64/3 ERROR CHECKSUM");
+    return;
+  }
+  const uint8_t* pixels = frame;
+  if (livePacketBytes != kLiveFrameBytes) {
+    size_t decoded = 0;
+    for (size_t index = 0; index < livePacketBytes; index += 2) {
+      const size_t count = frame[index];
+      if (count == 0 || decoded + count > kLiveFrameBytes) {
+        Serial.println("LED64/3 ERROR FRAME");
+        return;
+      }
+      memset(playbackPixels + decoded, frame[index + 1], count);
+      decoded += count;
+    }
+    if (decoded != kLiveFrameBytes) {
+      Serial.println("LED64/3 ERROR FRAME");
+      return;
+    }
+    pixels = playbackPixels;
+  }
+  for (int y = 0; y < kHeight; ++y) {
+    for (int x = 0; x < kWidth; ++x) {
+      const uint8_t value = pixels[y * kWidth + x];
+      const uint8_t red = (value >> 5) * 255 / 7;
+      const uint8_t green = ((value >> 2) & 7) * 255 / 7;
+      const uint8_t blue = (value & 3) * 85;
+      matrix->drawPixelRGB888(x, y, red, liveSwap ? blue : green, liveSwap ? green : blue);
+    }
+  }
+  matrix->flipDMABuffer();
+  liveActivity = millis();
+  Serial.printf("LED64/3 SHOWN %08lX\n", static_cast<unsigned long>(expectedCRC));
+}
 }
 
 void setup() {
@@ -307,8 +413,7 @@ void setup() {
   // This dedicated partition holds the frame across power cycles.
   storageReady = LittleFS.begin(true, "/littlefs", 4, "led64");
   animationReady = animationStorage.begin(true, "/animation", 4, "ledanim");
-  hasFrame = panelReady && storageReady && readFrame();
-  if (panelReady && !playSavedAnimation() && hasFrame) showFrame();
+  if (panelReady) restoreSavedDisplay();
 }
 
 void loop() {
@@ -316,11 +421,15 @@ void loop() {
     if (receiving == Reception::animation) {
       discardDraft();
       Serial.println("LED64/2 ERROR TIMEOUT");
+    } else if (receiving == Reception::live) {
+      stopLive();
+      Serial.println("LED64/3 ERROR TIMEOUT");
     } else {
       Serial.println("LED64/1 ERROR TIMEOUT");
     }
     receiving = Reception::none;
   }
+  if (liveActive && millis() - liveActivity > 3500) stopLive();
   if (draft && millis() - draftActivity > 10000) discardDraft();
 
   while (Serial.available() > 0) {
@@ -329,6 +438,7 @@ void loop() {
       frame[received++] = byte;
       if (receiving == Reception::still && received == sizeof(frame)) finishFrame();
       if (receiving == Reception::animation && received == kAnimationFrameBytes) finishAnimationFrame();
+      if (receiving == Reception::live && received == livePacketBytes) finishLiveFrame();
     } else if (byte == '\n') {
       if (!discardLine) {
         command[commandLength] = '\0';

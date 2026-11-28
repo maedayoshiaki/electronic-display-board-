@@ -51,18 +51,27 @@ export async function loadImage(file, width, height) {
 export function textGrid(text, width, height, size, rgb) {
   const value = text.trim().slice(0, 256);
   if (!value) return null;
+  const rows = value.split(/\r\n|[\r\n\u2028\u2029]/);
   const target = canvas(width, height);
   const context = target.getContext('2d', { willReadFrequently: true });
   for (let pixels = Math.min(size, height); pixels >= 1; pixels--) {
     context.font = `700 ${pixels}px "Yu Gothic", Meiryo, "Hiragino Sans", sans-serif`;
-    const metric = context.measureText(value);
-    const left = Math.ceil(metric.actualBoundingBoxLeft);
-    const ascent = Math.ceil(metric.actualBoundingBoxAscent);
-    const actualWidth = left + Math.ceil(metric.actualBoundingBoxRight);
-    const actualHeight = ascent + Math.ceil(metric.actualBoundingBoxDescent);
+    const metrics = rows.map(row => context.measureText(row));
+    const widths = metrics.map(metric =>
+      Math.ceil(metric.actualBoundingBoxLeft) + Math.ceil(metric.actualBoundingBoxRight));
+    const visible = widths.map((value, index) => value > 0 ? index : -1).filter(index => index >= 0);
+    if (!visible.length) return null;
+    const rowHeight = Math.ceil(pixels * 1.18);
+    const top = Math.min(...visible.map(index => index * rowHeight - Math.ceil(metrics[index].actualBoundingBoxAscent)));
+    const bottom = Math.max(...visible.map(index => index * rowHeight + Math.ceil(metrics[index].actualBoundingBoxDescent)));
+    const actualWidth = Math.max(...widths);
+    const actualHeight = bottom - top;
     if (actualWidth < 1 || actualHeight < 1 || actualWidth > width || actualHeight > height) continue;
     context.clearRect(0, 0, width, height);
-    context.fillText(value, left, ascent);
+    for (const index of visible) {
+      const x = Math.floor((actualWidth - widths[index]) / 2) + Math.ceil(metrics[index].actualBoundingBoxLeft);
+      context.fillText(rows[index], x, index * rowHeight - top);
+    }
     const alpha = context.getImageData(0, 0, actualWidth, actualHeight).data;
     const result = grid(actualWidth, actualHeight);
     for (let index = 0; index < result.pixels.length; index++) {
@@ -157,4 +166,9 @@ async function loadVideo(file, width, height) {
 export async function loadMedia(file, width, height) {
   return /\.gif$/i.test(file.name) || file.type === 'image/gif'
     ? loadGif(file, width, height) : loadVideo(file, width, height);
+}
+
+export function readMirroredFrame(video) {
+  if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) return null;
+  return sourceGrid(video, video.videoWidth, video.videoHeight, 64, 64);
 }

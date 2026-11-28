@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, net, protocol, session } = require('electron');
+const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, net, protocol, session } = require('electron');
 const { randomUUID } = require('node:crypto');
 const { readFile, writeFile } = require('node:fs/promises');
 const path = require('node:path');
@@ -34,7 +34,7 @@ async function start() {
     autoHideMenuBar: true, backgroundColor: '#f5f7fa',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true,
-      nodeIntegration: false, spellcheck: false,
+      nodeIntegration: false, spellcheck: false, backgroundThrottling: false,
     },
   });
   window.removeMenu();
@@ -43,10 +43,11 @@ async function start() {
 
   const browser = session.defaultSession;
   const isWindow = contents => contents === window.webContents && contents.getURL() === entry;
-  browser.setPermissionCheckHandler((contents, permission, origin) =>
-    isWindow(contents) && permission === 'serial' && isEditorURL(origin));
+  const allows = (contents, permission, origin) =>
+    isWindow(contents) && ['serial', 'display-capture'].includes(permission) && isEditorURL(origin);
+  browser.setPermissionCheckHandler(allows);
   browser.setPermissionRequestHandler((contents, permission, callback, details) =>
-    callback(isWindow(contents) && permission === 'serial' && isEditorURL(details.requestingUrl)));
+    callback(allows(contents, permission, details.requestingUrl)));
 
   let selection;
   function sendChoices() {
@@ -94,6 +95,45 @@ async function start() {
   });
   window.on('closed', () => finishSelection());
 
+  let screenSelection;
+  browser.setDisplayMediaRequestHandler(async (request, callback) => {
+    if (!request.userGesture || !request.videoRequested || request.audioRequested ||
+        !isEditorURL(request.securityOrigin) || request.frame?.url !== entry) {
+      callback(null);
+      return;
+    }
+    screenSelection?.callback(null);
+    const id = randomUUID();
+    screenSelection = { id, callback, sources: new Map() };
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 0, height: 0 },
+      });
+      if (window.isDestroyed() || screenSelection?.id !== id) return;
+      screenSelection.sources = new Map(sources.map(source => [source.id, source]));
+      window.webContents.send('board:screen-choices', {
+        request: id, sources: sources.map(({ id, name }) => ({ id, name })),
+      });
+    } catch {
+      if (screenSelection?.id !== id) return;
+      screenSelection = undefined;
+      callback(null);
+    }
+  });
+  ipcMain.on('board:choose-screen', (event, request, id) => {
+    if (!isWindow(event.sender) || !screenSelection || screenSelection.id !== request) return;
+    const { callback, sources } = screenSelection;
+    const source = sources.get(id);
+    if (!source && id !== '') return;
+    screenSelection = undefined;
+    callback(source ? { video: source } : null);
+  });
+  window.on('closed', () => {
+    screenSelection?.callback(null);
+    screenSelection = undefined;
+  });
+
   ipcMain.handle('board:save', async (event, format, contents) => {
     if (!isWindow(event.sender)) throw new Error('アクセスできません。');
     const json = format === 'json' && typeof contents === 'string' && contents.length < 40_000_000;
@@ -122,6 +162,10 @@ async function start() {
       document.querySelector('#undo').click();
       if (frames() !== 1) throw new Error('Undo did not restore the project');
       const { loadMedia } = await import('./media.mjs');
+      const { textGrid } = await import('./media.mjs');
+      const text = textGrid('AB\\nCD', 64, 64, 16, 0xff0000);
+      const oneLine = textGrid('ABCD', 64, 64, 16, 0xff0000);
+      if (!text || !oneLine || text.height <= oneLine.height) throw new Error('Multiline text did not render');
       const gif = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///yH5BAAAAAAALAAAAAABAAEAAAIBRAA7'), c => c.charCodeAt(0));
       const imported = await loadMedia(new File([gif], 'sample.gif', { type: 'image/gif' }), 64, 64);
       if (imported.length !== 1) throw new Error('GIF decoding failed');
@@ -171,6 +215,32 @@ async function start() {
       document.querySelector('#send').click();
       await opened;
     })()`, true);
+    if (process.platform === 'win32') {
+      // The Windows build runner only opens and cancels the picker; it never grants a source.
+      window.show();
+      window.focus();
+      await window.webContents.executeJavaScript(`(async () => {
+        const picker = document.querySelector('#screen-dialog');
+        const opened = new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            observer.disconnect();
+            reject(new Error('Screen selector did not open'));
+          }, 10000);
+          const observer = new MutationObserver(() => {
+            if (!picker.open) return;
+            clearTimeout(timeout);
+            observer.disconnect();
+            document.querySelector('#cancel-screen').click();
+            resolve();
+          });
+          observer.observe(picker, { attributes: true, attributeFilter: ['open'] });
+        });
+        const request = navigator.mediaDevices.getDisplayMedia({ audio: false, video: true });
+        request.catch(() => {});
+        await opened;
+        await request.then(() => { throw new Error('Cancellation granted a screen source'); }, () => {});
+      })()`, true);
+    }
     console.log('Editor, GIF/MP4 and USB selection smoke tests passed');
     app.exit(0);
   }

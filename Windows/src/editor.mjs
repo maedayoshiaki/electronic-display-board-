@@ -2,8 +2,8 @@ import {
   amber, decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid,
   maxDuration, maxFrames, resizeGrid, rgbTestFrame, stampGrid, validInteger, validSize,
 } from './model.mjs';
-import { loadImage, loadMedia, paintGrid, textGrid } from './media.mjs';
-import { writePanel } from './serial.mjs';
+import { loadImage, loadMedia, paintGrid, readMirroredFrame, textGrid } from './media.mjs';
+import { mirrorPanel, writePanel } from './serial.mjs';
 
 const $ = id => document.getElementById(id);
 const history = [];
@@ -19,6 +19,8 @@ let playbackID = 0;
 let sending = false;
 let usbRequest;
 let sendingColorTest = false;
+let mirrorControl;
+let captureRequest;
 let state = { frames: [frame(experiment(64, 64))], selected: 0 };
 
 const current = () => state.frames[state.selected];
@@ -96,9 +98,11 @@ function render() {
 function updateActions(width, height) {
   $('undo').disabled = history.length === 0;
   $('redo').disabled = future.length === 0;
-  $('send').disabled = sending || width !== 64 || height !== 64;
+  $('send').disabled = sending || !!mirrorControl || width !== 64 || height !== 64;
   $('send').title = width === 64 && height === 64 ? '' : '実機に書き込むには64 × 64ドットに設定します';
   $('send').textContent = sending ? '書き込み中…' : '掲示板に書き込む';
+  $('mirror').disabled = sending;
+  $('mirror').textContent = mirrorControl ? 'ミラーリングを停止' : '画面ミラーリング';
   $('preview').setAttribute('aria-pressed', playing);
   panel.classList.toggle('preview', playing);
 }
@@ -310,7 +314,6 @@ for (const swatch of document.querySelectorAll('[data-color]')) {
 }
 $('center-text').onclick = () => addText(true);
 $('place-text').onclick = () => addText(false);
-$('words').onkeydown = event => { if (event.key === 'Enter') addText(true); };
 $('preset').onclick = () => {
   $('words').value = '実験中';
   applyFrame(frame(experiment(current().grid.width, current().grid.height), current().milliseconds));
@@ -360,6 +363,8 @@ colorOrder.onchange = () => localStorage.setItem('panel-color-order', colorOrder
 function updateUsbActions() {
   $('confirm-usb').disabled = !$('ports').value;
   $('test-colors').disabled = !$('ports').value;
+  $('confirm-usb').textContent = mirrorControl ? '共有する画面を選ぶ' : '書き込む';
+  $('test-colors').hidden = !!mirrorControl;
 }
 
 window.board.onPortChoices(({ request, ports }) => {
@@ -383,7 +388,15 @@ function choosePort(id = '') {
 $('ports').onchange = updateUsbActions;
 $('cancel-usb').onclick = () => choosePort();
 usbDialog.oncancel = event => { event.preventDefault(); choosePort(); };
-$('confirm-usb').onclick = () => choosePort($('ports').value);
+$('confirm-usb').onclick = () => {
+  if (mirrorControl) {
+    captureRequest = navigator.mediaDevices.getDisplayMedia({
+      audio: false, video: { frameRate: { ideal: 8, max: 10 } },
+    });
+    captureRequest.catch(() => {});
+  }
+  choosePort($('ports').value);
+};
 $('test-colors').onclick = () => {
   sendingColorTest = true;
   choosePort($('ports').value);
@@ -392,7 +405,7 @@ $('brightness').oninput = () => {
   $('brightness-value').textContent = `${Math.round(Number($('brightness').value) / 255 * 100)}%`;
 };
 $('send').onclick = async () => {
-  if (sending || current().grid.width !== 64 || current().grid.height !== 64) return;
+  if (sending || mirrorControl || current().grid.width !== 64 || current().grid.height !== 64) return;
   const { frames } = state;
   sending = true;
   sendingColorTest = false;
@@ -417,11 +430,69 @@ $('send').onclick = async () => {
   }
 };
 
+const screenDialog = $('screen-dialog');
+let screenRequest;
+window.board.onScreenChoices(({ request, sources }) => {
+  const select = $('screens');
+  screenRequest = request;
+  select.replaceChildren(new Option(sources.length ? '共有する画面を選択' : '共有できる画面がありません', ''));
+  for (const source of sources) select.add(new Option(source.name, source.id));
+  $('confirm-screen').disabled = true;
+  if (!screenDialog.open) screenDialog.showModal();
+});
+function chooseScreen(id = '') {
+  if (!screenRequest) return;
+  window.board.chooseScreen(screenRequest, id);
+  screenRequest = undefined;
+  screenDialog.close();
+}
+$('screens').onchange = () => { $('confirm-screen').disabled = !$('screens').value; };
+$('cancel-screen').onclick = () => chooseScreen();
+$('confirm-screen').onclick = () => chooseScreen($('screens').value);
+screenDialog.oncancel = event => { event.preventDefault(); chooseScreen(); };
+$('mirror').onclick = async () => {
+  if (mirrorControl) {
+    mirrorControl.abort();
+    return;
+  }
+  if (sending) return;
+  const controller = new AbortController();
+  mirrorControl = controller;
+  updateActions(current().grid.width, current().grid.height);
+  let stream;
+  const video = document.createElement('video');
+  video.muted = true;
+  try {
+    const port = await navigator.serial.requestPort();
+    if (!captureRequest) return;
+    stream = await captureRequest;
+    controller.signal.throwIfAborted();
+    for (const track of stream.getVideoTracks()) track.addEventListener('ended', () => controller.abort(), { once: true });
+    video.srcObject = stream;
+    await video.play();
+    report('掲示板と接続中…');
+    await mirrorPanel(port, Number($('brightness').value), colorOrder.value,
+      () => readMirroredFrame(video), controller.signal, () => report('画面を掲示板にミラーリング中'));
+    report('画面ミラーリングを終了しました');
+  } catch (error) {
+    if (['NotFoundError', 'NotAllowedError', 'AbortError'].includes(error.name) || controller.signal.aborted) {
+      report('画面ミラーリングを終了しました');
+    } else report(error.message, true);
+  } finally {
+    video.srcObject = null;
+    if (stream) for (const track of stream.getTracks()) track.stop();
+    else captureRequest?.then(started => started.getTracks().forEach(track => track.stop()), () => {});
+    captureRequest = undefined;
+    mirrorControl = undefined;
+    updateActions(current().grid.width, current().grid.height);
+  }
+};
+
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && stamp) { stamp = undefined; render(); }
   if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
   const key = event.key.toLowerCase();
-  if (key === 'z' && !event.target.matches('input')) {
+  if (key === 'z' && !event.target.matches('input, textarea')) {
     event.preventDefault();
     if (event.shiftKey) travel(future, history);
     else travel(history, future);

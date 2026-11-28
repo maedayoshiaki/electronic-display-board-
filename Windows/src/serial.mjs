@@ -54,10 +54,7 @@ function checkError(line, version) {
   throw new Error(errors[line.split(' ').at(-1)] ?? `制御基板の応答: ${line}`);
 }
 
-export async function sendFrames(link, frames, brightness, order, progress = () => {}) {
-  const animated = frames.length > 1;
-  const version = animated ? 'LED64/2' : 'LED64/1';
-  if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+async function connect(link, version) {
   const deadline = performance.now() + 5000;
   let ready = false;
   while (!ready && performance.now() < deadline) {
@@ -71,12 +68,15 @@ export async function sendFrames(link, frames, brightness, order, progress = () 
     }
   }
   if (!ready) {
-    throw new Error(animated
-      ? '動画・点滅用の受信用プログラムから応答がありません。USBポートとファームウェアを確認してください。'
-      : '掲示板から応答がありません。USBポートとファームウェアを確認してください。');
+    const errors = {
+      'LED64/1': '掲示板から応答がありません。USBポートとファームウェアを確認してください。',
+      'LED64/2': '動画・点滅用の受信用プログラムから応答がありません。USBポートとファームウェアを確認してください。',
+      'LED64/3': '画面ミラーリングに対応したファームウェアから応答がありません。USBポートとファームウェアを確認してください。',
+    };
+    throw new Error(errors[version]);
   }
 
-  async function exchange(command, expected, payload = new Uint8Array()) {
+  return async (command, expected, payload = new Uint8Array()) => {
     const header = encoder.encode(`${version} ${command}\n`);
     const packet = new Uint8Array(header.length + payload.length);
     packet.set(header);
@@ -89,9 +89,17 @@ export async function sendFrames(link, frames, brightness, order, progress = () 
       if (line === `${version} ${expected}`) return;
       checkError(line, version);
     }
-    throw new Error('基板から保存完了の応答が届きませんでした。');
-  }
+    throw new Error(version === 'LED64/3'
+      ? '掲示板から映像転送の応答が届きませんでした。'
+      : '基板から保存完了の応答が届きませんでした。');
+  };
+}
 
+export async function sendFrames(link, frames, brightness, order, progress = () => {}) {
+  const animated = frames.length > 1;
+  const version = animated ? 'LED64/2' : 'LED64/1';
+  if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  const exchange = await connect(link, version);
   if (!animated) {
     const bytes = packPixels(frames[0].grid, false, order);
     const crc = checksum(bytes);
@@ -107,7 +115,53 @@ export async function sendFrames(link, frames, brightness, order, progress = () 
   await exchange('COMMIT', `OK ${frames.length}`);
 }
 
-export async function writePanel(port, frames, brightness, order, progress) {
+export function packMirrorPixels(grid, order = 'RGB') {
+  const [r, g, b] = channelShifts[order];
+  const pixels = Uint8Array.from(grid.pixels, value =>
+    (value >> r & 0xe0) | (value >> g >> 3 & 0x1c) | (value >> b >> 6 & 3));
+  const encoded = [];
+  for (let index = 0; index < pixels.length;) {
+    const value = pixels[index];
+    let count = 1;
+    while (count < 255 && index + count < pixels.length && pixels[index + count] === value) count++;
+    encoded.push(count, value);
+    index += count;
+  }
+  return encoded.length < pixels.length ? Uint8Array.from(encoded) : pixels;
+}
+
+export async function sendMirror(link, brightness, order, readFrame, signal, onReady) {
+  if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  const exchange = await connect(link, 'LED64/3');
+  signal.throwIfAborted();
+  try {
+    await exchange(`START ${brightness} 0`, 'OPEN');
+    while (!signal.aborted) {
+      const grid = readFrame();
+      if (!grid) throw new Error('共有画面の映像を取得できませんでした。');
+      const pixels = packMirrorPixels(grid, order);
+      const crc = checksum(pixels);
+      await exchange(`FRAME ${pixels.length} ${crc}`, `SHOWN ${crc}`, pixels);
+      if (onReady) {
+        onReady();
+        onReady = undefined;
+      }
+      if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 90));
+    }
+  } finally {
+    await exchange('STOP', 'STOPPED').catch(() => {});
+  }
+}
+
+export function writePanel(port, frames, brightness, order, progress) {
+  return withPort(port, link => sendFrames(link, frames, brightness, order, progress));
+}
+
+export function mirrorPanel(port, brightness, order, readFrame, signal, onReady) {
+  return withPort(port, link => sendMirror(link, brightness, order, readFrame, signal, onReady));
+}
+
+async function withPort(port, transfer) {
   await port.open({ baudRate: 115200, bufferSize: 16384 });
   const reader = port.readable.getReader();
   const writer = port.writable.getWriter();
@@ -168,7 +222,7 @@ export async function writePanel(port, frames, brightness, order, progress) {
   };
 
   try {
-    await sendFrames(link, frames, brightness, order, progress);
+    await transfer(link);
   } finally {
     await reader.cancel().catch(() => {});
     await receive;

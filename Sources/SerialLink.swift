@@ -13,24 +13,70 @@ enum SerialLink {
         }.sorted().map { "/dev/" + $0 }
     }
 
-    static func send(_ project: AnimationProject, port: String, brightness: Int, swapGreenBlue: Bool) throws {
+    static func send(_ project: AnimationProject, port: String, brightness: Int) throws {
         let grid = project.frames[0].grid
         guard grid.width == width, grid.height == height else { throw LinkError.dimensions }
         guard (8...128).contains(brightness) else { throw LinkError.brightness }
         guard ports().contains(port) else { throw LinkError.disconnected }
         let serial = try SerialPort(path: port)
 
-        let swap = swapGreenBlue ? 1 : 0
         if project.frames.count == 1 {
             try serial.handshake(version: "LED64/1")
-            try sendStill(grid, over: serial, brightness: brightness, swap: swap)
+            try sendStill(grid, over: serial, brightness: brightness)
         } else {
             try serial.handshake(version: "LED64/2")
-            try sendAnimation(project, over: serial, brightness: brightness, swap: swap)
+            try sendAnimation(project, over: serial, brightness: brightness)
         }
     }
 
-    private static func sendStill(_ grid: DotGrid, over serial: SerialPort, brightness: Int, swap: Int) throws {
+    static func mirror(
+        port: String, brightness: Int, frame: @Sendable () throws -> DotGrid?,
+        didStart: @Sendable () -> Void
+    ) async throws {
+        guard (8...128).contains(brightness) else { throw LinkError.brightness }
+        guard ports().contains(port) else { throw LinkError.disconnected }
+        let serial = try SerialPort(path: port)
+        try serial.handshake(version: "LED64/3")
+        let frameDeadline = Date().addingTimeInterval(5)
+        while try frame() == nil {
+            guard Date() < frameDeadline else { throw LinkError.noScreenFrames }
+            try await Task.sleep(for: .milliseconds(90))
+        }
+        try Task.checkCancellation()
+        defer { try? serial.exchange("LED64/3 STOP", expecting: "LED64/3 STOPPED") }
+        try serial.exchange("LED64/3 START \(brightness) 0", expecting: "LED64/3 OPEN")
+        didStart()
+        while !Task.isCancelled {
+            if let grid = try frame() {
+                let pixels = mirrorPixels(grid)
+                let checksum = String(format: "%08X", crc32(pixels))
+                try serial.exchange(
+                    "LED64/3 FRAME \(pixels.count) \(checksum)", payload: pixels,
+                    expecting: "LED64/3 SHOWN \(checksum)"
+                )
+            }
+            try await Task.sleep(for: .milliseconds(90))
+        }
+    }
+
+    static func mirrorPixels(_ grid: DotGrid) -> Data {
+        let pixels = grid.pixels.map {
+            UInt8(truncatingIfNeeded: ($0 >> 16 & 0xE0) | ($0 >> 11 & 0x1C) | ($0 >> 6 & 3))
+        }
+        var encoded = Data()
+        var index = 0
+        while index < pixels.count {
+            let value = pixels[index]
+            var count = 1
+            while count < 255, index + count < pixels.count, pixels[index + count] == value { count += 1 }
+            encoded.append(UInt8(count))
+            encoded.append(value)
+            index += count
+        }
+        return encoded.count < pixels.count ? encoded : Data(pixels)
+    }
+
+    private static func sendStill(_ grid: DotGrid, over serial: SerialPort, brightness: Int) throws {
         var frame = Data(capacity: grid.pixels.count * 3)
         for pixel in grid.pixels {
             frame.append(UInt8(truncatingIfNeeded: pixel >> 16))
@@ -38,15 +84,15 @@ enum SerialLink {
             frame.append(UInt8(truncatingIfNeeded: pixel))
         }
         let check = String(format: "%08X", crc32(frame))
-        try serial.exchange("LED64/1 FRAME \(check) \(brightness) \(swap)",
+        try serial.exchange("LED64/1 FRAME \(check) \(brightness) 0",
                             payload: frame, expecting: "LED64/1 OK \(check)")
     }
 
     private static func sendAnimation(
-        _ project: AnimationProject, over serial: SerialPort, brightness: Int, swap: Int
+        _ project: AnimationProject, over serial: SerialPort, brightness: Int
     ) throws {
         let version = "LED64/2"
-        try serial.exchange("\(version) BEGIN \(project.frames.count) \(brightness) \(swap)",
+        try serial.exchange("\(version) BEGIN \(project.frames.count) \(brightness) 0",
                             expecting: "\(version) OPEN")
         for (index, frame) in project.frames.enumerated() {
             var pixels = Data(capacity: frame.grid.pixels.count * 2)
@@ -113,7 +159,11 @@ private final class SerialPort {
                 }
             }
         }
-        throw version == "LED64/2" ? LinkError.animationReceiver : LinkError.noReceiver
+        switch version {
+        case "LED64/2": throw LinkError.animationReceiver
+        case "LED64/3": throw LinkError.mirrorReceiver
+        default: throw LinkError.noReceiver
+        }
     }
 
     func exchange(_ command: String, payload: Data = Data(), expecting reply: String) throws {
@@ -184,7 +234,8 @@ private final class SerialPort {
 }
 
 enum LinkError: LocalizedError {
-    case dimensions, brightness, disconnected, noReceiver, animationReceiver, noAcknowledgment, writeTimeout
+    case dimensions, brightness, disconnected, noReceiver, animationReceiver, mirrorReceiver
+    case noAcknowledgment, writeTimeout, noScreenFrames
     case controller(String)
     case system(String, Int32)
 
@@ -195,6 +246,8 @@ enum LinkError: LocalizedError {
         case .disconnected: "USBポートが見つかりません。ケーブルを接続して一覧を更新してください。"
         case .noReceiver: "掲示板の受信用プログラムから応答がありません。USBポートと初回セットアップを確認してください。"
         case .animationReceiver: "動画と点滅の書き込みには、ESP32-LEDPROの受信用プログラムを更新してください。"
+        case .mirrorReceiver: "画面ミラーリングには、対応版のESP32ファームウェアが必要です。"
+        case .noScreenFrames: "共有した画面の映像を取得できませんでした。"
         case .noAcknowledgment: "書き込みの完了応答が届きませんでした。表示を確認してから再試行してください。"
         case .writeTimeout: "データの送信が時間内に完了しませんでした。"
         case .controller(let reply):

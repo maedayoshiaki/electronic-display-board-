@@ -5,6 +5,87 @@ import UniformTypeIdentifiers
 struct AnimationFrame: Codable, Equatable, Sendable {
     var grid: DotGrid
     var milliseconds: Int = 500
+    private(set) var image: FrameImage?
+
+    init(grid: DotGrid, milliseconds: Int = 500) {
+        self.grid = grid
+        self.milliseconds = milliseconds
+    }
+
+    mutating func placeImage(_ source: DotGrid) throws {
+        let placed = FrameImage(source: source)
+        grid = try placed.render(width: grid.width, height: grid.height)
+        image = placed
+    }
+
+    mutating func adjustImage(_ placement: ImagePlacement) throws {
+        guard var image else { return }
+        image.placement = placement
+        grid = try image.render(width: grid.width, height: grid.height)
+        self.image = image
+    }
+
+    mutating func applyPixelEdits(_ edited: DotGrid, previous: DotGrid) {
+        if image != nil {
+            for index in edited.pixels.indices where edited.pixels[index] != previous.pixels[index] {
+                image?.overrides[index] = edited.pixels[index]
+            }
+        }
+        grid = edited
+    }
+
+    mutating func resize(width: Int, height: Int) throws {
+        guard var image else {
+            grid = grid.resized(width: width, height: height)
+            return
+        }
+        var overrides: [Int: UInt32] = [:]
+        for (index, pixel) in image.overrides {
+            let x = index % grid.width
+            let y = index / grid.width
+            if x < width && y < height { overrides[y * width + x] = pixel }
+        }
+        image.overrides = overrides
+        grid = try image.render(width: width, height: height)
+        self.image = image
+    }
+}
+
+struct ImagePlacement: Codable, Equatable, Sendable {
+    static let scales = 10...400
+    static let horizontal = -256...256
+    static let vertical = -128...128
+
+    var scale = 100
+    var x = 0
+    var y = 0
+
+    var isValid: Bool {
+        Self.scales.contains(scale) && Self.horizontal.contains(x) && Self.vertical.contains(y)
+    }
+}
+
+struct FrameImage: Codable, Equatable, Sendable {
+    let source: DotGrid
+    var placement = ImagePlacement()
+    var overrides: [Int: UInt32] = [:]
+
+    func render(width: Int, height: Int) throws -> DotGrid {
+        var result = try DotGrid.image(
+            source.cgImage(), width: width, height: height,
+            scalePercent: placement.scale, offsetX: placement.x, offsetY: placement.y
+        )
+        for (index, color) in overrides {
+            result[index % width, index / width] = color
+        }
+        return result
+    }
+
+    func isValid(for grid: DotGrid) -> Bool {
+        placement.isValid && overrides.allSatisfy { index, color in
+            grid.pixels.indices.contains(index) && color <= 0xFFFFFF
+        }
+    }
 }
 
 struct AnimationProject: Codable, Equatable, Sendable {
@@ -20,6 +101,7 @@ struct AnimationProject: Codable, Equatable, Sendable {
         guard let first = frames.first, frames.count <= Self.maxFrames, frames.allSatisfy({
             $0.grid.width == first.grid.width && $0.grid.height == first.grid.height
                 && Self.duration.contains($0.milliseconds)
+                && $0.image?.isValid(for: $0.grid) != false
         }) else { throw AnimationError.invalidProject }
         self.frames = frames
     }

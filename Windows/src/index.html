@@ -15,6 +15,7 @@
       <button id="open">開く</button>
       <button id="save">保存</button>
       <button id="export">PNGを書き出す</button>
+      <button id="mirror">画面ミラーリング</button>
       <button id="send" class="primary">掲示板に書き込む</button>
     </div>
   </header>
@@ -38,7 +39,7 @@
       <section>
         <h2>文字</h2>
         <label class="hidden-label" for="words">表示する文字列</label>
-        <input id="words" maxlength="256" value="実験中">
+        <textarea id="words" maxlength="256" rows="3">実験中</textarea>
         <label class="field">文字サイズ <input id="text-size" type="number" min="4" max="96" value="20"> px</label>
         <div class="row">
           <button id="center-text">中央に置換</button>
@@ -112,6 +113,11 @@
       <button id="test-colors">RGB見本を書き込む</button>
       <button id="confirm-usb" class="primary">書き込む</button>
     </div>
+  </dialog>
+  <dialog id="screen-dialog">
+    <h2>掲示板に映す画面を選ぶ</h2>
+    <label>画面・ウインドウ <select id="screens"></select></label>
+    <div class="dialog-actions"><button id="cancel-screen">キャンセル</button><button id="confirm-screen" class="primary">共有する</button></div>
   </dialog>
   <dialog id="size-dialog">
     <form id="size-form">

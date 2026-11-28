@@ -42,6 +42,7 @@ final class EditorState {
     var grid: DotGrid { project.frames[selection].grid }
     var milliseconds: Int { project.frames[selection].milliseconds }
     var canAddFrame: Bool { project.frames.count < AnimationProject.maxFrames }
+    var imagePlacement: ImagePlacement? { project.frames[selection].image?.placement }
 
     func select(_ tool: Tool) {
         stamp = nil
@@ -50,9 +51,34 @@ final class EditorState {
 
     func replace(_ next: DotGrid) {
         stamp = nil
-        guard next != grid else { return }
+        guard next != grid || imagePlacement != nil else { return }
         remember(snapshot)
-        project.frames[selection].grid = next
+        project.frames[selection] = AnimationFrame(grid: next, milliseconds: milliseconds)
+    }
+
+    func insertImage(_ source: DotGrid, replacingAllFrames: Bool) throws {
+        var next = AnimationFrame(grid: grid, milliseconds: replacingAllFrames ? 500 : milliseconds)
+        try next.placeImage(source)
+        if replacingAllFrames {
+            load(try AnimationProject(frames: [next]))
+        } else {
+            remember(snapshot)
+            stamp = nil
+            project.frames[selection] = next
+        }
+    }
+
+    func adjustImage(_ placement: ImagePlacement) {
+        guard let current = imagePlacement, placement != current, placement.isValid else { return }
+        do {
+            var frame = project.frames[selection]
+            try frame.adjustImage(placement)
+            remember(snapshot)
+            stamp = nil
+            project.frames[selection] = frame
+        } catch {
+            problem = error.localizedDescription
+        }
     }
 
     func load(_ next: AnimationProject) {
@@ -64,10 +90,16 @@ final class EditorState {
 
     func resize(width: Int, height: Int) {
         guard grid.width != width || grid.height != height else { return }
-        remember(snapshot)
-        stamp = nil
-        for index in project.frames.indices {
-            project.frames[index].grid = project.frames[index].grid.resized(width: width, height: height)
+        do {
+            var resized = project
+            for index in resized.frames.indices {
+                try resized.frames[index].resize(width: width, height: height)
+            }
+            remember(snapshot)
+            stamp = nil
+            project = resized
+        } catch {
+            problem = error.localizedDescription
         }
     }
 
@@ -81,8 +113,9 @@ final class EditorState {
         guard canAddFrame else { return }
         remember(snapshot)
         stamp = nil
-        var frame = project.frames[selection]
-        if blank { frame.grid = DotGrid(width: grid.width, height: grid.height) }
+        let frame = blank
+            ? AnimationFrame(grid: DotGrid(width: grid.width, height: grid.height), milliseconds: milliseconds)
+            : project.frames[selection]
         project.frames.insert(frame, at: selection + 1)
         if selectNew { selection += 1 }
     }
@@ -93,6 +126,10 @@ final class EditorState {
         stamp = nil
         project.frames.remove(at: selection)
         selection = min(selection, project.frames.count - 1)
+    }
+
+    func clearFrames() {
+        load(AnimationProject(grid: DotGrid(width: grid.width, height: grid.height)))
     }
 
     func moveFrame(by offset: Int) {
@@ -142,10 +179,12 @@ final class EditorState {
     }
 
     func finishStroke() {
-        if let start = strokeStart, start != grid {
+        let after = grid
+        if let start = strokeStart, start != after {
             var before = snapshot
             before.project.frames[selection].grid = start
             remember(before)
+            project.frames[selection].applyPixelEdits(after, previous: start)
         }
         strokeStart = nil
         lastCell = nil
@@ -171,9 +210,13 @@ final class EditorState {
         guard let stamp else { return }
         let origin = Cell(x: min(cell.x, grid.width - stamp.width),
                           y: min(cell.y, grid.height - stamp.height))
-        var next = grid
+        let previous = grid
+        var next = previous
         next.place(stamp, at: origin)
-        replace(next)
+        self.stamp = nil
+        guard next != previous else { return }
+        remember(snapshot)
+        project.frames[selection].applyPixelEdits(next, previous: previous)
     }
 
     func cancelPlacement() {
@@ -201,16 +244,19 @@ struct EditorView: View {
     @State private var zoom = 1.0
     @State private var preview = false
     @State private var playbackStart = Date()
-    @State private var importing = false
+    @State private var importTask: Task<Void, Never>?
+    @State private var imageDropTargeted = false
+    @State private var imageDropID: UUID?
     @State private var resizing = false
     @State private var columns = 64
     @State private var rows = 64
     @State private var showingUSB = false
     @State private var sending = false
+    @State private var choosingMirror = false
+    @State private var mirrorTask: Task<Void, Never>?
     @State private var ports: [String] = []
     @State private var selectedPort = ""
     @AppStorage("panelBrightness") private var brightness = 64
-    @AppStorage("swapGreenBlue") private var swapGreenBlue = false
 
     private let palette: [(name: String, rgb: UInt32)] = [
         ("琥珀", DotGrid.amber), ("赤", 0xFF4D57), ("緑", 0x5BDE89),
@@ -244,17 +290,32 @@ struct EditorView: View {
                     Label("PNGを書き出す", systemImage: "square.and.arrow.up")
                 }
             }
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
                 Button {
+                    choosingMirror = false
                     showingUSB = true
                 } label: {
                     Label(sending ? "書き込み中…" : "掲示板に書き込む",
                           systemImage: "cable.connector")
                         .labelStyle(.titleAndIcon)
                 }
+                .disabled(sending || mirrorTask != nil)
+                Button {
+                    if let mirrorTask {
+                        mirrorTask.cancel()
+                    } else {
+                        choosingMirror = true
+                        showingUSB = true
+                    }
+                } label: {
+                    Label(mirrorTask == nil ? "画面ミラーリング" : "ミラーリングを停止",
+                          systemImage: mirrorTask == nil ? "display" : "stop.circle")
+                        .labelStyle(.titleAndIcon)
+                }
                 .disabled(sending)
             }
         }
+        .onDisappear { mirrorTask?.cancel() }
         .sheet(isPresented: $showingUSB) {
             usbForm.onAppear(perform: refreshPorts)
         }
@@ -314,9 +375,13 @@ struct EditorView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 9) {
                     Text("文字").font(.headline)
-                    TextField("表示する文字列", text: $words)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { placeText(center: true) }
+                    TextEditor(text: $words)
+                        .font(.body)
+                        .frame(height: 57)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary).allowsHitTesting(false)
+                        }
+                        .accessibilityLabel("表示する文字列")
                     Stepper(value: $textSize, in: 4...96) {
                         Text("文字サイズ  \(textSize) px")
                             .monospacedDigit()
@@ -333,14 +398,23 @@ struct EditorView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
                     Text("画像とひな形").font(.headline)
-                    Button(action: importImage) {
-                        Label("画像で置換…", systemImage: "photo")
+                    Button {
+                        importImage(replacingAllFrames: false)
+                    } label: {
+                        Label("このフレームに画像…", systemImage: "photo")
                     }
+                    .help("選択中のフレームだけを画像で置き換えます")
+                    Button {
+                        importImage(replacingAllFrames: true)
+                    } label: {
+                        Label("画像1枚に置換…", systemImage: "photo.on.rectangle")
+                    }
+                    .help("すべてのフレームを画像1枚で置き換えます")
                     Button(action: importAnimation) {
-                        Label(importing ? "動画を取り込み中…" : "動画・GIFを開く…",
+                        Label(importTask != nil ? "動画を取り込み中…" : "動画・GIFを開く…",
                               systemImage: "film")
                     }
-                    .disabled(importing)
+                    .disabled(importTask != nil)
                     Button {
                         words = "実験中"
                         editor.replace(.experiment(width: editor.grid.width, height: editor.grid.height))
@@ -350,10 +424,26 @@ struct EditorView: View {
                     Button {
                         editor.replace(DotGrid(width: editor.grid.width, height: editor.grid.height))
                     } label: {
-                        Label("すべて消す", systemImage: "trash")
+                        Label("このフレームを消去", systemImage: "eraser")
                     }
                 }
                 .buttonStyle(.plain)
+
+                if editor.imagePlacement != nil {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("このフレームの画像").font(.headline)
+                        placementField("大きさ", value: \.scale, range: ImagePlacement.scales, step: 5, unit: "%")
+                        placementField("横位置", value: \.x, range: ImagePlacement.horizontal, step: 1, unit: "px")
+                            .help("正の値で右へ移動")
+                        placementField("縦位置", value: \.y, range: ImagePlacement.vertical, step: 1, unit: "px")
+                            .help("正の値で下へ移動")
+                        Button("大きさと位置をリセット") {
+                            editTimeline { editor.adjustImage(ImagePlacement()) }
+                        }
+                        .disabled(editor.imagePlacement == ImagePlacement())
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 20)
@@ -361,6 +451,32 @@ struct EditorView: View {
         }
         .frame(width: 252)
         .background(.background)
+    }
+
+    private func placementField(
+        _ label: String, value keyPath: WritableKeyPath<ImagePlacement, Int>,
+        range: ClosedRange<Int>, step: Int, unit: String
+    ) -> some View {
+        let value = Binding(
+            get: { (editor.imagePlacement ?? ImagePlacement())[keyPath: keyPath] },
+            set: { next in
+                guard let current = editor.imagePlacement else { return }
+                var placement = current
+                placement[keyPath: keyPath] = min(range.upperBound, max(range.lowerBound, next))
+                editTimeline { editor.adjustImage(placement) }
+            }
+        )
+        return HStack(spacing: 6) {
+            Text(label).frame(width: 48, alignment: .leading)
+            TextField(label, value: value, format: .number.grouping(.never))
+                .textFieldStyle(.roundedBorder)
+                .monospacedDigit()
+                .frame(width: 55)
+            Text(unit).frame(width: 19, alignment: .leading)
+            Stepper(label, value: value, in: range, step: step)
+                .labelsHidden()
+                .fixedSize()
+        }
     }
 
     private var stage: some View {
@@ -405,39 +521,48 @@ struct EditorView: View {
                     }
             }
 
-            GeometryReader { geometry in
-                let padding: CGFloat = 13
-                let availableWidth = max(1, geometry.size.width - padding * 2)
-                let availableHeight = max(1, geometry.size.height - padding * 2)
-                let fit = min(availableWidth / CGFloat(editor.grid.width),
-                              availableHeight / CGFloat(editor.grid.height))
-                let cellSize = preview ? fit : max(3, floor(fit * zoom))
-                ScrollView([.horizontal, .vertical]) {
-                    Group {
-                        if preview {
-                            TimelineView(.animation(minimumInterval: 0.025)) { clock in
-                                GridImage(grid: editor.frame(at: clock.date.timeIntervalSince(playbackStart)))
+            ImageDropArea(
+                targeted: $imageDropTargeted,
+                onDrop: importDroppedImage,
+                content: GeometryReader { geometry in
+                    let padding: CGFloat = 13
+                    let availableWidth = max(1, geometry.size.width - padding * 2)
+                    let availableHeight = max(1, geometry.size.height - padding * 2)
+                    let fit = min(availableWidth / CGFloat(editor.grid.width),
+                                  availableHeight / CGFloat(editor.grid.height))
+                    let cellSize = preview ? fit : max(3, floor(fit * zoom))
+                    ScrollView([.horizontal, .vertical]) {
+                        Group {
+                            if preview {
+                                TimelineView(.animation(minimumInterval: 0.025)) { clock in
+                                    GridImage(grid: editor.frame(at: clock.date.timeIntervalSince(playbackStart)))
+                                }
+                            } else {
+                                GridCanvas(editor: editor, cellSize: cellSize)
                             }
-                        } else {
-                            GridCanvas(editor: editor, cellSize: cellSize)
                         }
+                        .frame(
+                            width: CGFloat(editor.grid.width) * cellSize,
+                            height: CGFloat(editor.grid.height) * cellSize
+                        )
+                        .padding(padding)
+                        .frame(minWidth: geometry.size.width, minHeight: geometry.size.height)
                     }
-                    .frame(
-                        width: CGFloat(editor.grid.width) * cellSize,
-                        height: CGFloat(editor.grid.height) * cellSize
-                    )
-                    .padding(padding)
-                    .frame(minWidth: geometry.size.width, minHeight: geometry.size.height)
+                    .defaultScrollAnchor(.center)
                 }
-                .defaultScrollAnchor(.center)
-            }
+            )
             .background(Color(rgb: 0x171A20), in: RoundedRectangle(cornerRadius: 16))
             .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                if imageDropTargeted {
+                    RoundedRectangle(cornerRadius: 16)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [7, 4]))
+                        .allowsHitTesting(false)
+                }
+            }
 
             HStack {
-                Text(editor.stamp == nil
-                     ? (preview ? "プレビュー表示" : "クリックまたはドラッグでドットを編集")
-                     : "グリッドをクリックして文字を配置")
+                Text(imageDropTargeted ? "ドロップでこのフレームに画像を挿入" : stageHint)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if editor.stamp != nil {
@@ -462,6 +587,12 @@ struct EditorView: View {
         }
         .padding(22)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var stageHint: String {
+        if editor.stamp != nil { return "グリッドをクリックして文字を配置" }
+        if preview { return "プレビュー表示" }
+        return "マスをクリックして編集。画像はドロップで挿入"
     }
 
     private var sizeForm: some View {
@@ -492,7 +623,7 @@ struct EditorView: View {
 
     private var usbForm: some View {
         VStack(alignment: .leading, spacing: 13) {
-            Text("ESP32-LEDPROに書き込む").font(.headline)
+            Text(choosingMirror ? "画面ミラーリング" : "ESP32-LEDPROに書き込む").font(.headline)
             HStack {
                 Picker("USBポート", selection: $selectedPort) {
                     Text(ports.isEmpty ? "未接続" : "選択してください").tag("")
@@ -516,8 +647,11 @@ struct EditorView: View {
                     .monospacedDigit()
                     .frame(width: 36, alignment: .trailing)
             }
-            Toggle("緑と青を入れ替える", isOn: $swapGreenBlue)
-            if !matchesPanel {
+            if choosingMirror {
+                Text("選んだ画面やウインドウを掲示板に映します。停止すると元の表示に戻ります。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !matchesPanel {
                 Text("実機には64 × 64ドットのグリッドを使用してください。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -526,10 +660,13 @@ struct EditorView: View {
                 Button("キャンセル") { showingUSB = false }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("書き込む", action: sendToPanel)
+                Button(choosingMirror ? "共有する画面を選ぶ" : "書き込む") {
+                    if choosingMirror { startMirroring() }
+                    else { sendToPanel() }
+                }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(selectedPort.isEmpty || !matchesPanel)
+                    .disabled(selectedPort.isEmpty || (!choosingMirror && !matchesPanel))
             }
         }
         .padding(17)
@@ -566,6 +703,12 @@ struct EditorView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                Button("全フレームを消去", systemImage: "trash") {
+                    cancelAnimationImport()
+                    editTimeline { editor.clearFrames() }
+                    editor.message = "空のフレーム1枚に戻しました"
+                }
+                .help("すべてのフレームを消去して、空のフレーム1枚から編集を始めます")
                 Spacer(minLength: 10)
                 Text("表示時間")
                 TextField("表示時間", value: Binding(
@@ -621,9 +764,9 @@ struct EditorView: View {
         .background(.background)
     }
 
-    private func editTimeline(_ action: () -> Void) {
+    private func editTimeline(_ action: () throws -> Void) rethrows {
         preview = false
-        action()
+        try action()
     }
 
     private var footer: some View {
@@ -673,7 +816,6 @@ struct EditorView: View {
         let project = editor.project
         let port = selectedPort
         let brightness = brightness
-        let swapGreenBlue = swapGreenBlue
         showingUSB = false
         sending = true
         editor.message = "掲示板に書き込み中（\(project.frames.count)フレーム）…"
@@ -682,11 +824,36 @@ struct EditorView: View {
             defer { sending = false }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try SerialLink.send(project, port: port, brightness: brightness, swapGreenBlue: swapGreenBlue)
+                    try SerialLink.send(project, port: port, brightness: brightness)
                 }.value
                 editor.message = "掲示板に表示を保存しました"
             } catch {
                 editor.message = "掲示板への書き込みを完了できませんでした"
+                editor.problem = error.localizedDescription
+            }
+        }
+    }
+
+    private func startMirroring() {
+        let port = selectedPort
+        let brightness = brightness
+        showingUSB = false
+        editor.message = "共有する画面を選択…"
+        mirrorTask = Task {
+            defer { mirrorTask = nil }
+            do {
+                try await ScreenMirror.run(port: port, brightness: brightness) {
+                    Task { @MainActor in
+                        if mirrorTask?.isCancelled == false {
+                            editor.message = "画面を掲示板にミラーリング中"
+                        }
+                    }
+                }
+                editor.message = "画面ミラーリングを終了しました"
+            } catch is CancellationError {
+                editor.message = "画面ミラーリングを終了しました"
+            } catch {
+                editor.message = "画面ミラーリングを開始・継続できませんでした"
                 editor.problem = error.localizedDescription
             }
         }
@@ -699,6 +866,7 @@ struct EditorView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let next = try AnimationProject.decodeProject(Data(contentsOf: url))
+            cancelAnimationImport()
             editTimeline { editor.load(next) }
             editor.message = "\(url.lastPathComponent) を開きました"
         } catch {
@@ -715,7 +883,8 @@ struct EditorView: View {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             let project = editor.project
-            let data = project.frames.count == 1 && project.frames[0].milliseconds == 500
+            let data = project.frames.count == 1
+                && project.frames[0].milliseconds == 500 && project.frames[0].image == nil
                 ? try encoder.encode(editor.grid) : try encoder.encode(project)
             try data.write(to: url, options: .atomic)
             editor.message = "\(url.lastPathComponent) に保存しました"
@@ -737,16 +906,51 @@ struct EditorView: View {
         }
     }
 
-    private func importImage() {
+    private func importImage(replacingAllFrames: Bool) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let image = try DotGrid.image(from: url, width: editor.grid.width, height: editor.grid.height)
-            editor.replace(image)
-            editor.message = "\(url.lastPathComponent) を読み込みました"
+            let image = try DotGrid.imageAsset(from: url)
+            cancelAnimationImport()
+            try editTimeline { try editor.insertImage(image, replacingAllFrames: replacingAllFrames) }
+            editor.message = replacingAllFrames
+                ? "全フレームを \(url.lastPathComponent) に置き換えました"
+                : "選択中のフレームに \(url.lastPathComponent) を読み込みました"
         } catch {
             editor.problem = error.localizedDescription
+        }
+    }
+
+    private func importDroppedImage(_ source: DroppedImage) {
+        cancelAnimationImport()
+        let request = UUID()
+        imageDropID = request
+        let project = editor.project
+        let selection = editor.selection
+        editor.message = "ドロップした画像を取り込み中…"
+        source.load { result in
+            guard imageDropID == request else { return }
+            imageDropID = nil
+            do {
+                let image = try result.get()
+                guard editor.project == project, editor.selection == selection else {
+                    editor.message = "フレームが変わりました。画像をもう一度ドロップしてください"
+                    return
+                }
+                try editTimeline { try editor.insertImage(image, replacingAllFrames: false) }
+                editor.message = "選択中のフレームに画像を挿入しました"
+            } catch {
+                editor.message = nil
+                editor.problem = error.localizedDescription
+            }
+        }
+    }
+
+    private func cancelAnimationImport() {
+        if let importTask {
+            importTask.cancel()
+            self.importTask = nil
         }
     }
 
@@ -754,17 +958,18 @@ struct EditorView: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.movie, .gif]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        importing = true
         editor.message = "動画を取り込み中…"
         let width = editor.grid.width
         let height = editor.grid.height
-        Task {
-            defer { importing = false }
+        importTask = Task {
+            defer { if !Task.isCancelled { importTask = nil } }
             do {
                 let clip = try await AnimationImport.load(url, width: width, height: height)
+                try Task.checkCancellation()
                 editTimeline { editor.load(clip) }
                 editor.message = "\(url.lastPathComponent) を \(clip.frames.count) フレームで取り込みました"
             } catch {
+                guard !Task.isCancelled else { return }
                 editor.problem = error.localizedDescription
                 editor.message = nil
             }

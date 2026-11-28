@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, resizeGrid, rgbTestFrame, stampGrid,
 } from '../src/model.mjs';
-import { checksum, packPixels, sendFrames } from '../src/serial.mjs';
+import { checksum, packMirrorPixels, packPixels, sendFrames, sendMirror } from '../src/serial.mjs';
 
 test('opens old static JSON and round-trips animations with Mac-compatible timing', () => {
   const still = grid(64, 64);
@@ -108,4 +108,39 @@ test('creates a 64 × 64 color test with pure red, green and blue from the left'
   assert.equal(sample.height, 64);
   assert.deepEqual([10, 28, 50].map(x => sample.pixels[32 * 64 + x]), [0xff0000, 0x00ff00, 0x0000ff]);
   assert.equal(sample.pixels[32 * 64 + 22], 0);
+});
+
+test('streams a packed screen frame and stops without saving to flash', async () => {
+  const screen = grid(64, 64);
+  screen.pixels.fill(0xff0000);
+  const compressed = packMirrorPixels(screen);
+  assert.deepEqual([...compressed.slice(0, 2)], [255, 224]);
+  assert.equal([...compressed].filter((_, index) => index % 2 === 0).reduce((sum, count) => sum + count), 4096);
+  assert.deepEqual([...packMirrorPixels(screen, 'BGR').slice(0, 2)], [255, 3]);
+  const controller = new AbortController();
+  const sequence = [];
+  let reply;
+  const link = {
+    async write(packet) {
+      const end = packet.indexOf(10);
+      const [version, command, size, crc] = new TextDecoder().decode(packet.slice(0, end)).split(' ');
+      assert.equal(version, 'LED64/3');
+      sequence.push(command);
+      switch (command) {
+        case 'PING': reply = 'READY 64 64 STREAM'; break;
+        case 'START': reply = 'OPEN'; break;
+        case 'FRAME':
+          assert.equal(Number(size), compressed.length);
+          assert.equal(crc, checksum(compressed));
+          assert.deepEqual(packet.slice(end + 1), compressed);
+          reply = `SHOWN ${crc}`;
+          break;
+        case 'STOP': reply = 'STOPPED'; break;
+        default: assert.fail(command);
+      }
+    },
+    async readLine() { return `LED64/3 ${reply}`; },
+  };
+  await sendMirror(link, 64, 'RGB', () => screen, controller.signal, () => controller.abort());
+  assert.deepEqual(sequence, ['PING', 'START', 'FRAME', 'STOP']);
 });
