@@ -1,0 +1,51 @@
+name: Windows editor
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Windows/**'
+      - '.github/workflows/windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: Windows
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: Windows/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build:windows
+      - name: Launch packaged Windows app
+        shell: pwsh
+        run: |
+          $env:LED_BOARD_SMOKE_VIDEO = (Resolve-Path test/fixtures/clip.mp4).Path
+          $app = Start-Process dist/LEDBoardEditor-win32-x64/LEDBoardEditor.exe `
+            -ArgumentList '--smoke-test', '--enable-logging=stderr' -PassThru `
+            -RedirectStandardError smoke-error.txt -RedirectStandardOutput smoke-output.txt
+          if (-not $app.WaitForExit(60000)) { $app.Kill(); throw "Windows app smoke test timed out" }
+          Get-Content smoke-output.txt
+          Get-Content smoke-error.txt
+          if ($app.ExitCode -ne 0) { throw "Windows app exited with code $($app.ExitCode)" }
+      - name: Create portable ZIP
+        shell: pwsh
+        run: Compress-Archive -Path dist/LEDBoardEditor-win32-x64 -DestinationPath dist/LED-Board-Editor-Windows-x64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LED-Board-Editor-Windows-x64
+          path: Windows/dist/LED-Board-Editor-Windows-x64.zip
+          if-no-files-found: error

@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, resizeGrid, stampGrid,
+} from '../src/model.mjs';
+import { checksum, packPixels, sendFrames } from '../src/serial.mjs';
+
+test('opens old static JSON and round-trips animations with Mac-compatible timing', () => {
+  const still = grid(64, 64);
+  still.pixels[0] = 0xffc052;
+  const onOff = [frame(still, 600), frame(grid(64, 64), 250)];
+  assert.deepEqual(decodeProject(JSON.stringify(still)), [frame(still)]);
+  assert.deepEqual(decodeProject(encodeProject(onOff)), onOff);
+  assert.equal(frameIndexAt(onOff, 599), 0);
+  assert.equal(frameIndexAt(onOff, 600), 1);
+  assert.equal(frameIndexAt(onOff, 850), 0);
+  assert.throws(() => decodeProject(JSON.stringify({ frames: [frame(still), frame(grid(32, 32))] })));
+});
+
+test('fills diagonal gaps and retains drawing while resizing or placing a clipped stamp', () => {
+  const drawing = grid(5, 5);
+  drawLine(drawing, { x: 0, y: 0 }, { x: 4, y: 4 }, 0xff0000);
+  assert.equal(drawing.pixels.filter(Boolean).length, 5);
+  const smaller = resizeGrid(drawing, 4, 4);
+  const dot = grid(1, 1);
+  dot.pixels[0] = 0x0000ff;
+  const stamped = stampGrid(smaller, dot, 4, 2);
+  assert.equal(stamped.pixels[3 + 2 * 4], 0x0000ff);
+  assert.equal(stamped.pixels.filter(Boolean).length, 5);
+  assert.equal(smaller.pixels.filter(Boolean).length, 4);
+});
+
+test('sends the legacy RGB frame and the RGB565 blink sequence accepted by the firmware', async () => {
+  assert.equal(checksum(new TextEncoder().encode('123456789')), 'CBF43926');
+  const red = grid(64, 64);
+  red.pixels[0] = 0xff0000;
+  const blank = grid(64, 64);
+  assert.deepEqual([...packPixels(red, false).slice(0, 3)], [255, 0, 0]);
+  assert.deepEqual([...packPixels(red, true).slice(0, 2)], [0, 248]);
+  for (const animated of [false, true]) {
+    const version = animated ? 'LED64/2' : 'LED64/1';
+    let reply;
+    let count = 0;
+    let committed = false;
+    const link = {
+      async write(packet) {
+        const newline = packet.indexOf(10);
+        const [prefix, command, first, second] = new TextDecoder().decode(packet.slice(0, newline)).split(' ');
+        assert.equal(prefix, version);
+        let response;
+        switch (command) {
+          case 'PING': response = 'READY 64 64 STILL'; break;
+          case 'BEGIN':
+            assert.equal(first, '2');
+            response = 'OPEN';
+            break;
+          case 'FRAME': {
+            const payload = packet.slice(newline + 1);
+            assert.equal(payload.length, 4096 * (animated ? 2 : 3));
+            assert.equal(checksum(payload), animated ? second : first);
+            if (animated) assert.equal(first, count === 0 ? '600' : '250');
+            count++;
+            response = animated ? `STORED ${count}` : `OK ${first}`;
+            break;
+          }
+          case 'COMMIT':
+            assert.equal(count, 2);
+            committed = true;
+            response = 'OK 2';
+            break;
+          default: assert.fail(command);
+        }
+        reply = `${version} ${response}`;
+      },
+      async readLine() { const value = reply; reply = null; return value; },
+    };
+    const frames = animated ? [frame(red, 600), frame(blank, 250)] : [frame(red)];
+    await sendFrames(link, frames, 64, false);
+    assert.equal(count, frames.length);
+    assert.equal(committed, animated);
+  }
+});

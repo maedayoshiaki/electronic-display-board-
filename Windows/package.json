@@ -1,0 +1,16 @@
+{
+  "name": "led-board-editor",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Windows editor for the ESP32-LEDPRO LED panel",
+  "main": "src/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test",
+    "build:windows": "electron-packager . LEDBoardEditor --platform=win32 --arch=x64 --asar --overwrite --out=dist --ignore=^/test"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "electron": "45.5.0"
+  }
+}

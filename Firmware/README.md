@@ -5,6 +5,7 @@ MicroFan ESP32-LEDPROの16MBモデルと、P3 64×64 / 1/32スキャンのHUB75E
 ## 初回の書き込み
 
 Arduino IDEのボードマネージャーかPythonパッケージでEspressifの `esptool` 5を用意します。パネルに合った制御基板のUSBポート名に置き換え、先にフラッシュ全体をバックアップします。バックアップファイルはローカルで保管します。
+Windowsでは下の `/dev/cu.usbserial-120` を、デバイスマネージャーに表示される `COM3` などの名前に置き換えます。
 
 ```sh
 esptool --chip esp32 --port /dev/cu.usbserial-120 --baud 115200 read-flash 0 ALL original-flash.bin

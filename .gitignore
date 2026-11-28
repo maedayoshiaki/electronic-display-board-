@@ -1,3 +1,5 @@
 /backups/
 /build/
+/Windows/dist/
+/Windows/node_modules/
 .DS_Store

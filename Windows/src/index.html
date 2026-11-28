@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src blob:">
+  <title>電光掲示板エディタ</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="editor.mjs"></script>
+</head>
+<body>
+  <header class="toolbar">
+    <h1><span aria-hidden="true" class="mark">▦</span> 電光掲示板エディタ</h1>
+    <div class="actions">
+      <button id="open">開く</button>
+      <button id="save">保存</button>
+      <button id="export">PNGを書き出す</button>
+      <button id="send" class="primary">掲示板に書き込む</button>
+    </div>
+  </header>
+  <main>
+    <aside>
+      <section>
+        <h2>描画</h2>
+        <div class="row" aria-label="描画ツール">
+          <button id="pen" aria-pressed="true">ペン</button>
+          <button id="eraser" aria-pressed="false">消しゴム</button>
+        </div>
+        <div class="swatches" aria-label="描画色">
+          <button data-color="ffc052" class="amber" aria-label="琥珀"></button>
+          <button data-color="ff4d57" class="red" aria-label="赤"></button>
+          <button data-color="5bde89" class="green" aria-label="緑"></button>
+          <button data-color="5abfff" class="blue" aria-label="水色"></button>
+          <button data-color="f5f4f0" class="white" aria-label="白"></button>
+          <input id="color" type="color" value="#ffc052" aria-label="その他の色">
+        </div>
+      </section>
+      <section>
+        <h2>文字</h2>
+        <label class="hidden-label" for="words">表示する文字列</label>
+        <input id="words" maxlength="256" value="実験中">
+        <label class="field">文字サイズ <input id="text-size" type="number" min="4" max="96" value="20"> px</label>
+        <div class="row">
+          <button id="center-text">中央に置換</button>
+          <button id="place-text">位置を指定</button>
+        </div>
+      </section>
+      <section>
+        <h2>画像・動画</h2>
+        <button id="image">画像で置換…</button>
+        <button id="movie">動画・GIFを開く…</button>
+        <button id="preset">「実験中」に戻す</button>
+        <button id="clear">このフレームを消す</button>
+      </section>
+    </aside>
+    <section class="workspace" aria-label="LEDパネル">
+      <div class="workspace-header">
+        <div>
+          <h2>LEDパネル</h2>
+          <button id="size" class="quiet" title="グリッドの大きさを変更">64 × 64 ドット</button>
+        </div>
+        <div class="actions">
+          <button id="undo" title="元に戻す" aria-label="元に戻す">↶</button>
+          <button id="redo" title="やり直す" aria-label="やり直す">↷</button>
+          <button id="preview" aria-pressed="false">プレビュー</button>
+        </div>
+      </div>
+      <div class="viewport">
+        <div id="panel" class="panel">
+          <canvas id="matrix" aria-label="LEDパネルの編集グリッド"></canvas>
+          <div class="grid-lines" aria-hidden="true"></div>
+        </div>
+      </div>
+      <p id="hint">クリックまたはドラッグでドットを編集</p>
+    </section>
+  </main>
+  <section class="timeline" aria-label="フレーム一覧">
+    <div class="timeline-tools">
+      <h2>フレーム</h2><span id="count"></span>
+      <button id="duplicate">複製</button>
+      <button id="blank">空白</button>
+      <button id="blink" title="選択中の次に同じ長さの消灯フレームを追加">点滅</button>
+      <button id="left" title="前へ移動" aria-label="前へ移動">←</button>
+      <button id="right" title="後へ移動" aria-label="後へ移動">→</button>
+      <button id="remove">削除</button>
+      <label class="field duration">表示時間 <input id="duration" type="number" min="50" max="60000" step="1"> ms</label>
+    </div>
+    <div id="frames"></div>
+  </section>
+  <footer><span id="status" role="status">P3 LEDパネル</span><span id="lit"></span></footer>
+
+  <input hidden type="file" id="project-file" accept=".json,application/json">
+  <input hidden type="file" id="image-file" accept="image/*">
+  <input hidden type="file" id="movie-file" accept=".gif,.mp4,.mov,.webm,video/*,image/gif">
+  <dialog id="usb-dialog">
+    <h2>ESP32-LEDPROに書き込む</h2>
+    <label>USBポート <select id="ports"></select></label>
+    <label class="field">明るさ <input id="brightness" type="range" min="8" max="128" value="64"> <output id="brightness-value">25%</output></label>
+    <label class="check"><input id="swap" type="checkbox"> 緑と青を入れ替える</label>
+    <div class="dialog-actions"><button id="cancel-usb">キャンセル</button><button id="confirm-usb" class="primary">書き込む</button></div>
+  </dialog>
+  <dialog id="size-dialog">
+    <form id="size-form">
+      <h2>グリッドの大きさ</h2>
+      <label class="field">横 <input id="width" type="number" min="1" max="256" required></label>
+      <label class="field">縦 <input id="height" type="number" min="1" max="128" required></label>
+      <div class="dialog-actions"><button type="button" id="cancel-size">キャンセル</button><button class="primary">変更</button></div>
+    </form>
+  </dialog>
+</body>
+</html>
