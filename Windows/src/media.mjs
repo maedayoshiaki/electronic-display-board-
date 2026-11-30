@@ -1,4 +1,10 @@
-import { frame, grid, maxDuration, maxFrames } from './model.mjs';
+import {
+  faceSourceSize, frame, grid, maxDuration, maxFaceSourceBytes, maxFrames, minDuration,
+  minFaceZoom, pixelRegion, scrollFrames,
+} from './model.mjs';
+
+const wordSegments = new Intl.Segmenter('ja', { granularity: 'word' });
+const graphemeSegments = new Intl.Segmenter('ja');
 
 function canvas(width, height) {
   const canvas = document.createElement('canvas');
@@ -21,22 +27,58 @@ export function paintGrid(target, grid) {
   context.putImageData(image, 0, 0);
 }
 
-function sourceGrid(source, sourceWidth, sourceHeight, width, height) {
+function sourceGrid(source, sourceWidth, sourceHeight, width, height, region) {
+  const sourceRect = region ? pixelRegion(region, sourceWidth, sourceHeight)
+    : { x: 0, y: 0, width: sourceWidth, height: sourceHeight };
+  return rasterGrid(source, sourceRect, width, height);
+}
+
+function rasterGrid(source, sourceRect, width, height) {
   const target = canvas(width, height);
   const context = target.getContext('2d', { alpha: false, willReadFrequently: true });
-  const scale = Math.min(width / sourceWidth, height / sourceHeight);
-  const newWidth = Math.max(1, Math.round(sourceWidth * scale));
-  const newHeight = Math.max(1, Math.round(sourceHeight * scale));
+  const scale = Math.min(width / sourceRect.width, height / sourceRect.height);
+  const newWidth = Math.max(1, Math.round(sourceRect.width * scale));
+  const newHeight = Math.max(1, Math.round(sourceRect.height * scale));
   context.imageSmoothingEnabled = scale < 1;
   context.imageSmoothingQuality = 'high';
-  context.drawImage(source, Math.floor((width - newWidth) / 2), Math.floor((height - newHeight) / 2),
-    newWidth, newHeight);
+  context.drawImage(source, sourceRect.x, sourceRect.y, sourceRect.width, sourceRect.height,
+    Math.floor((width - newWidth) / 2), Math.floor((height - newHeight) / 2), newWidth, newHeight);
   const { data } = context.getImageData(0, 0, width, height);
   const result = grid(width, height);
   for (let index = 0; index < result.pixels.length; index++) {
     result.pixels[index] = (data[index * 4] << 16) | (data[index * 4 + 1] << 8) | data[index * 4 + 2];
   }
   return result;
+}
+
+export async function renderFace(item, zoomPercent, width = item.grid.width, height = item.grid.height) {
+  const bytes = Uint8Array.from(atob(item.face.source), char => char.charCodeAt(0));
+  const header = new DataView(bytes.buffer);
+  if (bytes.length < 24 || bytes.length > maxFaceSourceBytes ||
+      header.getUint32(16) !== faceSourceSize || header.getUint32(20) !== faceSourceSize) {
+    throw new Error('位置合わせ用の画像が正しくありません。');
+  }
+  const image = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+  try {
+    const span = Math.round(faceSourceSize * minFaceZoom / zoomPercent);
+    const margin = faceSourceSize - span;
+    const target = rasterGrid(image, {
+      x: Math.floor(margin / 2), y: Math.round(margin * 0.4), width: span, height: span,
+    }, width, height);
+    const overrides = {};
+    for (const [index, pixel] of Object.entries(item.face.overrides)) {
+      const x = Number(index) % item.grid.width;
+      const y = Math.floor(Number(index) / item.grid.width);
+      if (x < width && y < height) {
+        const destination = y * width + x;
+        overrides[destination] = pixel;
+        target.pixels[destination] = pixel;
+      }
+    }
+    return { ...item, grid: target, face: { ...item.face, zoomPercent, overrides } };
+  } finally {
+    image.close();
+  }
 }
 
 export async function loadImage(file, width, height) {
@@ -48,15 +90,42 @@ export async function loadImage(file, width, height) {
   }
 }
 
-export function textGrid(text, width, height, size, rgb) {
+function wrappedRows(row, width, measure) {
+  const lines = [];
+  const fits = text => Math.ceil(measure.measureText(text).width) <= width;
+  let line = '';
+  for (const { segment: word } of wordSegments.segment(row)) {
+    if (line && !fits(line + word)) {
+      lines.push(line.trimEnd());
+      line = '';
+    }
+    if (!line && !word.trim()) continue;
+    if (fits(word)) {
+      line += word;
+      continue;
+    }
+    for (const { segment: glyph } of graphemeSegments.segment(word)) {
+      if (line && !fits(line + glyph)) {
+        lines.push(line);
+        line = '';
+      }
+      line += glyph;
+    }
+  }
+  lines.push(line.trimEnd());
+  return lines;
+}
+
+export function textGrid(text, width, height, size, rgb, wrap = false) {
   const value = text.trim().slice(0, 256);
   if (!value) return null;
-  const rows = value.split(/\r\n|[\r\n\u2028\u2029]/);
-  const target = canvas(width, height);
-  const context = target.getContext('2d', { willReadFrequently: true });
-  for (let pixels = Math.min(size, height); pixels >= 1; pixels--) {
-    context.font = `700 ${pixels}px "Yu Gothic", Meiryo, "Hiragino Sans", sans-serif`;
-    const metrics = rows.map(row => context.measureText(row));
+  const paragraphs = value.split(/\r\n|[\r\n\u2028\u2029]/);
+  const measure = canvas(1, 1).getContext('2d');
+  for (let pixels = Math.min(size, wrap ? width : height); pixels >= 1; pixels--) {
+    const font = `700 ${pixels}px "Yu Gothic", Meiryo, "Hiragino Sans", sans-serif`;
+    measure.font = font;
+    const rows = wrap ? paragraphs.flatMap(row => wrappedRows(row, width, measure)) : paragraphs;
+    const metrics = rows.map(row => measure.measureText(row));
     const widths = metrics.map(metric =>
       Math.ceil(metric.actualBoundingBoxLeft) + Math.ceil(metric.actualBoundingBoxRight));
     const visible = widths.map((value, index) => value > 0 ? index : -1).filter(index => index >= 0);
@@ -67,7 +136,8 @@ export function textGrid(text, width, height, size, rgb) {
     const actualWidth = Math.max(...widths);
     const actualHeight = bottom - top;
     if (actualWidth < 1 || actualHeight < 1 || actualWidth > width || actualHeight > height) continue;
-    context.clearRect(0, 0, width, height);
+    const context = canvas(actualWidth, actualHeight).getContext('2d', { willReadFrequently: true });
+    context.font = font;
     for (const index of visible) {
       const x = Math.floor((actualWidth - widths[index]) / 2) + Math.ceil(metrics[index].actualBoundingBoxLeft);
       context.fillText(rows[index], x, index * rowHeight - top);
@@ -82,7 +152,15 @@ export function textGrid(text, width, height, size, rgb) {
   return null;
 }
 
-const boundedDuration = milliseconds => Math.min(maxDuration, Math.max(50, Math.round(milliseconds)));
+export function scrollingText(text, width, height, size, color, speed, direction) {
+  const horizontal = direction === 'left' || direction === 'right';
+  const words = horizontal
+    ? textGrid(text.replace(/\r\n|[\r\n\u2028\u2029]/g, ' '), 32_768, height, size, color)
+    : textGrid(text, width, 32_768, size, color, true);
+  return words ? scrollFrames(words, width, height, speed, direction) : null;
+}
+
+const boundedDuration = milliseconds => Math.min(maxDuration, Math.max(minDuration, Math.round(milliseconds)));
 
 async function loadGif(file, width, height) {
   const decoder = new ImageDecoder({ data: await file.arrayBuffer(), type: 'image/gif', preferAnimation: true });
@@ -168,7 +246,7 @@ export async function loadMedia(file, width, height) {
     ? loadGif(file, width, height) : loadVideo(file, width, height);
 }
 
-export function readMirroredFrame(video) {
+export function readMirroredFrame(video, region) {
   if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) return null;
-  return sourceGrid(video, video.videoWidth, video.videoHeight, 64, 64);
+  return sourceGrid(video, video.videoWidth, video.videoHeight, 64, 64, region);
 }

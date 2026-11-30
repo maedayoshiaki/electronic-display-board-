@@ -7,7 +7,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test",
-    "build:windows": "electron-packager . LEDBoardEditor --platform=win32 --arch=x64 --asar --overwrite --out=dist --ignore=^/test"
+    "build:windows": "electron-packager . LEDBoardEditor --platform=win32 --arch=x64 --asar --overwrite --out=dist --ignore=^/test --extra-resource=../Tools/align_faces.py"
   },
   "devDependencies": {
     "@electron/packager": "20.3.1",

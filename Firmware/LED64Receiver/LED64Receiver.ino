@@ -1,6 +1,9 @@
 #include <Arduino.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include <LittleFS.h>
+#include <esp_timer.h>
+#include <soc/i2s_reg.h>
+#include <soc/soc.h>
 
 namespace {
 constexpr int kWidth = 64;
@@ -10,6 +13,9 @@ constexpr size_t kAnimationFrameBytes = kWidth * kHeight * 2;
 constexpr size_t kLiveFrameBytes = kWidth * kHeight;
 constexpr size_t kAnimationHeaderBytes = 8;
 constexpr unsigned int kMaxFrames = 96;
+constexpr unsigned int kMinFrameMilliseconds = 1;
+constexpr unsigned int kMaxFrameMilliseconds = 60000;
+constexpr unsigned long kPanelHandoffTimeoutMs = 100;
 constexpr char kFramePath[] = "/led64-v1.bin";
 constexpr char kTemporaryPath[] = "/led64-v1.tmp";
 constexpr char kAnimationPath[] = "/scene.bin";
@@ -45,7 +51,12 @@ File playing;
 unsigned int playingFrames = 0;
 unsigned int playingIndex = 0;
 bool playingSwap = false;
-unsigned long nextFrameTime = 0;
+int64_t nextFrameTimeUs = 0;
+unsigned int preparedFrameMilliseconds = 0;
+int64_t cycleStartedUs = 0;
+int64_t lastCycleUs = 0;
+unsigned int cycleRequestedMs = 0;
+unsigned int lastCycleRequestedMs = 0;
 uint8_t playbackPixels[kAnimationFrameBytes];
 bool liveActive = false;
 bool liveSwap = false;
@@ -63,7 +74,26 @@ uint32_t checksum(const uint8_t* bytes, size_t count) {
   return crc ^ 0xFFFFFFFF;
 }
 
-void showFrame() {
+bool waitForPanelScan(uint32_t previousDescriptor) {
+  const unsigned long started = millis();
+  do {
+    const uint32_t descriptor = REG_READ(I2S_OUT_EOF_DES_ADDR_REG(ESP32_I2S_DEVICE));
+    if (descriptor != 0 && descriptor != previousDescriptor) return true;
+    delay(1);
+  } while (millis() - started < kPanelHandoffTimeoutMs);
+  return false;
+}
+
+bool presentPanelBuffer() {
+  const uint32_t previousDescriptor = REG_READ(I2S_OUT_EOF_DES_ADDR_REG(ESP32_I2S_DEVICE));
+  matrix->flipDMABuffer();
+  // The ESP32 driver queues the switch and immediately gives the old draw buffer back to us.
+  // A scan ending on the new chain confirms the old buffer can be drawn into again.
+  panelReady = waitForPanelScan(previousDescriptor);
+  return panelReady;
+}
+
+bool showFrame() {
   matrix->setBrightness8(brightness);
   size_t offset = 0;
   for (int y = 0; y < kHeight; ++y) {
@@ -75,7 +105,7 @@ void showFrame() {
                              swapGreenBlue ? green : blue);
     }
   }
-  matrix->flipDMABuffer();
+  return presentPanelBuffer();
 }
 
 bool readFrame() {
@@ -110,7 +140,7 @@ bool saveFrame() {
   return false;
 }
 
-bool playNextFrame() {
+bool prepareNextFrame() {
   if (playingIndex == playingFrames) {
     playingIndex = 0;
     if (!playing.seek(kAnimationHeaderBytes)) return false;
@@ -119,7 +149,7 @@ bool playNextFrame() {
   if (playing.read(duration, sizeof(duration)) != sizeof(duration) ||
       playing.read(playbackPixels, sizeof(playbackPixels)) != sizeof(playbackPixels)) return false;
   const unsigned int milliseconds = duration[0] | (duration[1] << 8);
-  if (milliseconds < 50 || milliseconds > 60000) return false;
+  if (milliseconds < kMinFrameMilliseconds || milliseconds > kMaxFrameMilliseconds) return false;
 
   size_t offset = 0;
   for (int y = 0; y < kHeight; ++y) {
@@ -131,14 +161,36 @@ bool playNextFrame() {
       matrix->drawPixelRGB888(x, y, red, playingSwap ? blue : green, playingSwap ? green : blue);
     }
   }
-  matrix->flipDMABuffer();
   ++playingIndex;
-  nextFrameTime = millis() + milliseconds;
+  preparedFrameMilliseconds = milliseconds;
+  return true;
+}
+
+bool showPreparedFrame(int64_t scheduledStartUs) {
+  const unsigned int duration = preparedFrameMilliseconds;
+  const int64_t durationUs = static_cast<int64_t>(duration) * 1000;
+  const int64_t nowUs = esp_timer_get_time();
+  // Keep small scheduling delays from accumulating, but give a frame its full
+  // time after an overrun of at least one frame. Always display frames in order.
+  const int64_t startUs = nowUs - scheduledStartUs >= durationUs ? nowUs : scheduledStartUs;
+  nextFrameTimeUs = startUs + durationUs;
+  preparedFrameMilliseconds = 0;
+  if (!presentPanelBuffer()) return false;
+  if (playingIndex == 1) {
+    const int64_t firstScanUs = esp_timer_get_time();
+    if (cycleRequestedMs != 0) {
+      lastCycleUs = firstScanUs - cycleStartedUs;
+      lastCycleRequestedMs = cycleRequestedMs;
+    }
+    cycleStartedUs = firstScanUs;
+    cycleRequestedMs = 0;
+  }
+  cycleRequestedMs += duration;
   return true;
 }
 
 bool playSavedAnimation() {
-  if (!animationReady) return false;
+  if (!panelReady || !animationReady) return false;
   playing = animationStorage.open(kAnimationPath, FILE_READ);
   uint8_t header[kAnimationHeaderBytes];
   if (!playing || playing.read(header, sizeof(header)) != sizeof(header) ||
@@ -151,8 +203,11 @@ bool playSavedAnimation() {
   playingFrames = header[4];
   playingIndex = 0;
   playingSwap = header[6];
+  preparedFrameMilliseconds = 0;
+  cycleRequestedMs = 0;
+  lastCycleUs = 0;
   matrix->setBrightness8(header[5]);
-  if (playNextFrame()) return true;
+  if (prepareNextFrame() && showPreparedFrame(esp_timer_get_time())) return true;
   playing.close();
   return false;
 }
@@ -170,13 +225,14 @@ void beginReception(Reception kind, uint32_t crc) {
 }
 
 void restoreSavedDisplay() {
+  if (!panelReady) return;
   hasFrame = storageReady && readFrame();
-  if (playSavedAnimation()) return;
+  if (playSavedAnimation() || !panelReady) return;
   if (hasFrame) {
     showFrame();
   } else {
     matrix->clearScreen();
-    matrix->flipDMABuffer();
+    presentPanelBuffer();
   }
 }
 
@@ -232,8 +288,24 @@ void handleAnimationCommand() {
     else Serial.println("LED64/2 READY 64 64 STILL");
     return;
   }
-  if (!panelReady || !animationReady) {
+  if (!panelReady) {
+    Serial.println("LED64/2 ERROR PANEL");
+    return;
+  }
+  if (!animationReady) {
     Serial.println("LED64/2 ERROR STORAGE");
+    return;
+  }
+  if (strcmp(command, "LED64/2 TIMING") == 0) {
+    Serial.printf("LED64/2 TIMING %u %u\n", kMinFrameMilliseconds, kMaxFrameMilliseconds);
+    return;
+  }
+  if (strcmp(command, "LED64/2 PERIOD") == 0) {
+    if (playing && lastCycleUs > 0) {
+      Serial.printf("LED64/2 PERIOD %u %lld\n", lastCycleRequestedMs, static_cast<long long>(lastCycleUs));
+    } else {
+      Serial.println("LED64/2 PERIOD WAIT");
+    }
     return;
   }
 
@@ -259,7 +331,7 @@ void handleAnimationCommand() {
     Serial.println("LED64/2 OPEN");
   } else if (draft && writtenFrames < draftFrames &&
              sscanf(command, "LED64/2 FRAME %u %8lx %c", &duration, &crc, &extra) == 2 &&
-             duration >= 50 && duration <= 60000) {
+             duration >= kMinFrameMilliseconds && duration <= kMaxFrameMilliseconds) {
     frameDuration = duration;
     draftActivity = millis();
     beginReception(Reception::animation, static_cast<uint32_t>(crc));
@@ -269,11 +341,11 @@ void handleAnimationCommand() {
     if (!animationStorage.rename(kAnimationTemp, kAnimationPath)) {
       discardDraft();
       playSavedAnimation();
-      Serial.println("LED64/2 ERROR STORAGE");
+      Serial.println(panelReady ? "LED64/2 ERROR STORAGE" : "LED64/2 ERROR PANEL");
     } else if (playSavedAnimation()) {
       Serial.printf("LED64/2 OK %u\n", playingFrames);
     } else {
-      Serial.println("LED64/2 ERROR STORAGE");
+      Serial.println(panelReady ? "LED64/2 ERROR STORAGE" : "LED64/2 ERROR PANEL");
     }
   } else {
     Serial.println("LED64/2 ERROR COMMAND");
@@ -334,10 +406,10 @@ void finishFrame() {
       Serial.println("LED64/1 ERROR STORAGE");
       return;
     }
-    showFrame();
     hasFrame = true;
     activeCRC = expectedCRC;
-    Serial.printf("LED64/1 OK %08lX\n", static_cast<unsigned long>(expectedCRC));
+    if (showFrame()) Serial.printf("LED64/1 OK %08lX\n", static_cast<unsigned long>(expectedCRC));
+    else Serial.println("LED64/1 ERROR PANEL");
   }
 }
 
@@ -392,7 +464,11 @@ void finishLiveFrame() {
       matrix->drawPixelRGB888(x, y, red, liveSwap ? blue : green, liveSwap ? green : blue);
     }
   }
-  matrix->flipDMABuffer();
+  if (!presentPanelBuffer()) {
+    stopLive();
+    Serial.println("LED64/3 ERROR PANEL");
+    return;
+  }
   liveActivity = millis();
   Serial.printf("LED64/3 SHOWN %08lX\n", static_cast<unsigned long>(expectedCRC));
 }
@@ -408,7 +484,7 @@ void setup() {
   config.double_buff = true;
   config.driver = HUB75_I2S_CFG::FM6124;
   matrix = new MatrixPanel_I2S_DMA(config);
-  panelReady = matrix->begin();
+  panelReady = matrix->begin() && waitForPanelScan(0);
 
   // This dedicated partition holds the frame across power cycles.
   storageReady = LittleFS.begin(true, "/littlefs", 4, "led64");
@@ -451,6 +527,7 @@ void loop() {
       else discardLine = true;
     }
   }
-  if (playing && static_cast<int32_t>(millis() - nextFrameTime) >= 0 && !playNextFrame()) playing.close();
+  if (playing && preparedFrameMilliseconds == 0 && !prepareNextFrame()) playing.close();
+  if (playing && esp_timer_get_time() >= nextFrameTimeUs && !showPreparedFrame(nextFrameTimeUs)) playing.close();
   delay(1);
 }

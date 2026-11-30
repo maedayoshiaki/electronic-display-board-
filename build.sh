@@ -7,8 +7,12 @@ trap 'rm -rf -- "$staging_dir"' EXIT
 
 app_name="電光掲示板エディタ.app"
 contents="$staging_dir/$app_name/Contents"
-mkdir -p "$contents/MacOS"
+mkdir -p "$contents/MacOS" "$contents/Resources"
 cp "$project_dir/Info.plist" "$contents/Info.plist"
+cp "$project_dir/Tools/align_faces.py" "$contents/Resources/"
+if command -v uv >/dev/null; then
+    cp -L "$(command -v uv)" "$contents/Resources/"
+fi
 
 /usr/bin/swiftc -O -target "$(uname -m)-apple-macos14.0" \
     -module-cache-path "$staging_dir/modules" "$@" \

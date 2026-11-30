@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, resizeGrid, rgbTestFrame, stampGrid,
+  applyPixelEdits, decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, pixelRegion,
+  resizeGrid, rgbTestFrame, scrollFrames, squareSelection, stampGrid,
 } from '../src/model.mjs';
 import { checksum, packMirrorPixels, packPixels, sendFrames, sendMirror } from '../src/serial.mjs';
 
@@ -28,6 +29,160 @@ test('fills diagonal gaps and retains drawing while resizing or placing a clippe
   assert.equal(stamped.pixels[3 + 2 * 4], 0x0000ff);
   assert.equal(stamped.pixels.filter(Boolean).length, 5);
   assert.equal(smaller.pixels.filter(Boolean).length, 4);
+});
+
+test('draws and erases thicker strokes without writing outside the grid', () => {
+  const drawing = grid(9, 9);
+  drawLine(drawing, { x: 0, y: 0 }, { x: 5, y: 5 }, 0xff0000, 5);
+  assert.equal(drawing.pixels.length, 81);
+  assert.ok(drawing.pixels.every(pixel => pixel === 0xff0000 || pixel === 0));
+  assert.equal(drawing.pixels[9 * 4 + 6], 0xff0000);
+  assert.equal(drawing.pixels[9 * 3 + 7], 0);
+  drawLine(drawing, { x: 5, y: 5 }, { x: 5, y: 5 }, 0, 2);
+  assert.deepEqual([5 + 5 * 9, 6 + 5 * 9, 5 + 6 * 9, 6 + 6 * 9].map(i => drawing.pixels[i]), [0, 0, 0, 0]);
+});
+
+test('retains an editable face and pixel overrides in a single-frame project', () => {
+  const base = grid(4, 4);
+  base.pixels[0] = 0xffffff;
+  const source = 'iVBORw0KGgoAAAANSUhEUgAAAQAAAAEAAQAAAAB0CZXLAAAAH0lEQVR4nO3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAvg0hAAAB8Wch7gAAAABJRU5ErkJggg==';
+  const photo = { ...frame(base), face: { source, zoomPercent: 80, overrides: {} } };
+  const edited = grid(4, 4);
+  edited.pixels[2] = 0xff0000;
+  const changed = applyPixelEdits(photo, edited);
+  assert.deepEqual(changed.face.overrides, { 0: 0, 2: 0xff0000 });
+  assert.deepEqual(decodeProject(encodeProject([changed])), [changed]);
+  assert.throws(() => decodeProject(encodeProject([{ ...changed, face: { ...changed.face, zoomPercent: 0 } }])));
+});
+
+test('scrolls text across both edges at the chosen speed while keeping the panel frame limit', () => {
+  const text = { width: 3, height: 1, pixels: [0xff0000, 0x00ff00, 0x0000ff] };
+  const slow = scrollFrames(text, 5, 3, 12);
+  const fast = scrollFrames(text, 5, 3, 40);
+  assert.deepEqual(slow[0].grid.pixels.slice(5, 10), [0, 0, 0, 0, 0xff0000]);
+  assert.deepEqual(slow.at(-2).grid.pixels.slice(5, 10), [0x0000ff, 0, 0, 0, 0]);
+  assert.ok(slow.at(-1).grid.pixels.every(pixel => pixel === 0));
+  const duration = frames => frames.reduce((total, item) => total + item.milliseconds, 0);
+  assert.ok(duration(slow) > duration(fast));
+  const long = scrollFrames({ width: 2400, height: 1, pixels: Array(2400).fill(0xffffff) }, 64, 64, 24);
+  assert.equal(long.length, 96);
+  assert.deepEqual(decodeProject(encodeProject(long)), long);
+});
+
+test('moves text in all four directions without changing glyph orientation', () => {
+  const text = { width: 2, height: 3, pixels: [1, 2, 3, 0, 4, 5] };
+  const directions = [
+    ['left', 5 + 2 * 6, 1, 3],
+    ['right', 2 * 6, 2, 3],
+    ['up', 2 + 6 * 6, 1, 4],
+    ['down', 2, 4, 4],
+  ];
+  const centered = stampGrid(grid(6, 7), text, 2, 2);
+  for (const [direction, firstLit, color, centeredAt] of directions) {
+    const frames = scrollFrames(text, 6, 7, 12, direction);
+    assert.equal(frames[0].grid.pixels.findIndex(Boolean), firstLit, direction);
+    assert.equal(frames[0].grid.pixels[firstLit], color, direction);
+    assert.deepEqual(frames[centeredAt].grid, centered, direction);
+    assert.ok(frames.at(-1).grid.pixels.every(pixel => pixel === 0), direction);
+  }
+  const long = scrollFrames({ width: 1, height: 2400, pixels: Array(2400).fill(1) }, 64, 64, 24, 'up');
+  assert.equal(long.length, 96);
+  assert.deepEqual(decodeProject(encodeProject(long)), long);
+});
+
+test('selects a square in either direction and maps it to the captured pixels', () => {
+  const start = { x: 130, y: 70 }, end = { x: 90, y: 30 };
+  for (const region of [squareSelection(start, end, 200, 100), squareSelection(end, start, 200, 100)]) {
+    assert.deepEqual(pixelRegion(region, 1000, 500), { x: 450, y: 150, width: 200, height: 200 });
+  }
+  const clipped = squareSelection({ x: 180, y: 10 }, { x: 260, y: -70 }, 200, 100);
+  assert.deepEqual(pixelRegion(clipped, 200, 100), { x: 180, y: 0, width: 10, height: 10 });
+  assert.equal(squareSelection(start, start, 200, 100), null);
+});
+
+test('sends 1 ms and 25 ms frames only after the receiver confirms the new timing range', async () => {
+  const animation = [frame(grid(64, 64), 1), frame(grid(64, 64), 25)];
+  assert.deepEqual(decodeProject(encodeProject(animation)), animation);
+  for (const fastReceiver of [true, false]) {
+    let reply;
+    const commands = [];
+    const sentDurations = [];
+    const link = {
+      async write(packet) {
+        const head = new TextDecoder().decode(packet.slice(0, packet.indexOf(10)));
+        const [, command, duration] = head.split(' ');
+        commands.push(command);
+        if (command === 'FRAME') sentDurations.push(Number(duration));
+        const replies = {
+          PING: 'READY 64 64 STILL',
+          TIMING: fastReceiver ? 'TIMING 1 60000' : 'ERROR COMMAND',
+          BEGIN: 'OPEN',
+          FRAME: `STORED ${sentDurations.length}`,
+          COMMIT: 'OK 2',
+        };
+        reply = `LED64/2 ${replies[command]}`;
+      },
+      async readLine() { return reply; },
+    };
+    if (fastReceiver) {
+      await sendFrames(link, animation, 64, 'RGB');
+      assert.deepEqual(sentDurations, [1, 25]);
+      assert.deepEqual(commands, ['PING', 'TIMING', 'BEGIN', 'FRAME', 'FRAME', 'COMMIT']);
+    } else {
+      await assert.rejects(sendFrames(link, animation, 64, 'RGB'), /プログラムを更新/);
+      assert.deepEqual(commands, ['PING', 'TIMING']);
+    }
+  }
+});
+
+test('stopping during a frame finishes its packet without committing the draft', async () => {
+  const controller = new AbortController();
+  const commands = [];
+  let reply;
+  const link = {
+    async write(packet) {
+      const newline = packet.indexOf(10);
+      const command = new TextDecoder().decode(packet.slice(0, newline)).split(' ')[1];
+      commands.push(command);
+      if (command === 'FRAME') {
+        assert.equal(packet.length - newline - 1, 8192);
+        controller.abort();
+      }
+      reply = 'LED64/2 ' + ({ PING: 'READY 64 64 PLAYING 2', BEGIN: 'OPEN', FRAME: 'STORED 1' }[command]);
+    },
+    async readLine() { return reply; },
+  };
+  const animation = [frame(grid(64, 64)), frame(grid(64, 64))];
+  const options = { signal: controller.signal, willCommit() { assert.fail('Saving began after cancellation'); } };
+  await assert.rejects(sendFrames(link, animation, 64, 'RGB', undefined, options), { name: 'AbortError' });
+  assert.deepEqual(commands, ['PING', 'BEGIN', 'FRAME']);
+});
+
+test('a still enters the saving phase immediately before sending its complete payload', async () => {
+  const controller = new AbortController();
+  let reply;
+  let saving = false;
+  const link = {
+    async write(packet) {
+      const newline = packet.indexOf(10);
+      const [, command, crc] = new TextDecoder().decode(packet.slice(0, newline)).split(' ');
+      if (command === 'PING') {
+        assert.equal(saving, false);
+        reply = 'LED64/1 READY 64 64 EMPTY';
+      } else {
+        assert.equal(command, 'FRAME');
+        assert.equal(saving, true);
+        assert.equal(packet.length - newline - 1, 12288);
+        reply = `LED64/1 OK ${crc}`;
+      }
+    },
+    async readLine() { return reply; },
+  };
+  await sendFrames(link, [frame(grid(64, 64))], 64, 'RGB', undefined, {
+    signal: controller.signal,
+    willCommit() { saving = true; },
+  });
+  assert.equal(saving, true);
 });
 
 test('sends the legacy RGB frame and the RGB565 blink sequence accepted by the firmware', async () => {

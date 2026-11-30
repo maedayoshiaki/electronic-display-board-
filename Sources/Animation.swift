@@ -6,6 +6,7 @@ struct AnimationFrame: Codable, Equatable, Sendable {
     var grid: DotGrid
     var milliseconds: Int = 500
     private(set) var image: FrameImage?
+    private(set) var face: FrameFace?
 
     init(grid: DotGrid, milliseconds: Int = 500) {
         self.grid = grid
@@ -16,6 +17,7 @@ struct AnimationFrame: Codable, Equatable, Sendable {
         let placed = FrameImage(source: source)
         grid = try placed.render(width: grid.width, height: grid.height)
         image = placed
+        face = nil
     }
 
     mutating func adjustImage(_ placement: ImagePlacement) throws {
@@ -25,29 +27,45 @@ struct AnimationFrame: Codable, Equatable, Sendable {
         self.image = image
     }
 
+    mutating func adjustFace(zoomPercent: Int) throws {
+        guard var face, face.zoomPercent != zoomPercent else { return }
+        face.zoomPercent = zoomPercent
+        grid = try face.render(width: grid.width, height: grid.height)
+        self.face = face
+    }
+
     mutating func applyPixelEdits(_ edited: DotGrid, previous: DotGrid) {
-        if image != nil {
+        if image != nil || face != nil {
             for index in edited.pixels.indices where edited.pixels[index] != previous.pixels[index] {
                 image?.overrides[index] = edited.pixels[index]
+                face?.overrides[index] = edited.pixels[index]
             }
         }
         grid = edited
     }
 
     mutating func resize(width: Int, height: Int) throws {
-        guard var image else {
+        if var face {
+            face.overrides = resizedOverrides(face.overrides, width: width, height: height)
+            grid = try face.render(width: width, height: height)
+            self.face = face
+        } else if var image {
+            image.overrides = resizedOverrides(image.overrides, width: width, height: height)
+            grid = try image.render(width: width, height: height)
+            self.image = image
+        } else {
             grid = grid.resized(width: width, height: height)
-            return
         }
+    }
+
+    private func resizedOverrides(_ source: [Int: UInt32], width: Int, height: Int) -> [Int: UInt32] {
         var overrides: [Int: UInt32] = [:]
-        for (index, pixel) in image.overrides {
+        for (index, pixel) in source {
             let x = index % grid.width
             let y = index / grid.width
             if x < width && y < height { overrides[y * width + x] = pixel }
         }
-        image.overrides = overrides
-        grid = try image.render(width: width, height: height)
-        self.image = image
+        return overrides
     }
 }
 
@@ -88,9 +106,45 @@ struct FrameImage: Codable, Equatable, Sendable {
     }
 }
 
+struct FrameFace: Codable, Equatable, Sendable {
+    static let zoomRange = 25...100
+    static let sourceSize = 256
+
+    let source: Data
+    var zoomPercent: Int
+    var overrides: [Int: UInt32] = [:]
+
+    func isValid(for grid: DotGrid) -> Bool {
+        Self.zoomRange.contains(zoomPercent) && (24...210_000).contains(source.count)
+            && source.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            && overrides.allSatisfy { grid.pixels.indices.contains($0.key) && $0.value <= 0xFFFFFF }
+    }
+
+    func render(width: Int, height: Int) throws -> DotGrid {
+        guard Self.zoomRange.contains(zoomPercent),
+              let source = CGImageSourceCreateWithData(source as CFData, nil),
+              CGImageSourceGetType(source) as String? == UTType.png.identifier,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              properties[kCGImagePropertyPixelWidth as String] as? Int == Self.sourceSize,
+              properties[kCGImagePropertyPixelHeight as String] as? Int == Self.sourceSize,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { throw BoardError.invalidImage }
+
+        let span = Int((Double(Self.sourceSize * Self.zoomRange.lowerBound) / Double(zoomPercent)).rounded())
+        let margin = Self.sourceSize - span
+        let crop = CGRect(x: margin / 2, y: Int((Double(margin) * 0.4).rounded()), width: span, height: span)
+        guard let cropped = image.cropping(to: crop) else { throw BoardError.invalidImage }
+        var result = try DotGrid.image(cropped, width: width, height: height)
+        for (index, color) in overrides {
+            result[index % width, index / width] = color
+        }
+        return result
+    }
+}
+
 struct AnimationProject: Codable, Equatable, Sendable {
     static let maxFrames = 96
-    static let duration = 50...60_000
+    static let duration = 1...60_000
     var frames: [AnimationFrame]
 
     init(grid: DotGrid) {
@@ -102,6 +156,8 @@ struct AnimationProject: Codable, Equatable, Sendable {
             $0.grid.width == first.grid.width && $0.grid.height == first.grid.height
                 && Self.duration.contains($0.milliseconds)
                 && $0.image?.isValid(for: $0.grid) != false
+                && $0.face?.isValid(for: $0.grid) != false
+                && ($0.image == nil || $0.face == nil)
         }) else { throw AnimationError.invalidProject }
         self.frames = frames
     }

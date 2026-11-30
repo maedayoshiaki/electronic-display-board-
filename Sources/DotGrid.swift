@@ -8,6 +8,36 @@ struct Cell: Equatable {
     let y: Int
 }
 
+enum ScrollDirection: CaseIterable {
+    case left, right, up, down
+
+    var title: String {
+        switch self {
+        case .left: "右から左"
+        case .right: "左から右"
+        case .up: "下から上"
+        case .down: "上から下"
+        }
+    }
+
+    var isHorizontal: Bool { self == .left || self == .right }
+    var increasesCoordinate: Bool { self == .right || self == .down }
+}
+
+enum ScrollSpeed: Int, CaseIterable {
+    case slow = 12
+    case normal = 24
+    case fast = 40
+
+    var title: String {
+        switch self {
+        case .slow: "ゆっくり"
+        case .normal: "標準"
+        case .fast: "速い"
+        }
+    }
+}
+
 struct DotGrid: Codable, Equatable, Sendable {
     static let columns = 1...256
     static let rows = 1...128
@@ -45,7 +75,22 @@ struct DotGrid: Codable, Equatable, Sendable {
         set { pixels[y * width + x] = newValue }
     }
 
-    mutating func draw(from start: Cell, to end: Cell, color: UInt32) {
+    static func brushOffsets(diameter: Int) -> [Cell] {
+        let size = min(15, max(1, diameter))
+        let first = -(size - 1) / 2
+        let center = 1 - size % 2
+        let range = first..<(first + size)
+        return range.flatMap { y in
+            range.compactMap { x in
+                let dx = 2 * x - center
+                let dy = 2 * y - center
+                return dx * dx + dy * dy <= size * size ? Cell(x: x, y: y) : nil
+            }
+        }
+    }
+
+    mutating func draw(from start: Cell, to end: Cell, color: UInt32, diameter: Int = 1) {
+        let brush = Self.brushOffsets(diameter: diameter)
         var x = start.x
         var y = start.y
         let dx = abs(end.x - x), dy = -abs(end.y - y)
@@ -53,7 +98,12 @@ struct DotGrid: Codable, Equatable, Sendable {
         let stepY = y < end.y ? 1 : -1
         var error = dx + dy
         while true {
-            self[x, y] = color
+            for offset in brush {
+                let column = x + offset.x, row = y + offset.y
+                if (0..<width).contains(column), (0..<height).contains(row) {
+                    self[column, row] = color
+                }
+            }
             if x == end.x && y == end.y { return }
             let twice = 2 * error
             if twice >= dy {
@@ -177,17 +227,73 @@ struct DotGrid: Codable, Equatable, Sendable {
     static func text(
         _ string: String, maxWidth: Int, maxHeight: Int, fontSize: Int, color: UInt32
     ) -> DotGrid? {
+        guard let text = rasterText(string, maxWidth: maxWidth, maxHeight: maxHeight, fontSize: fontSize, color: color)
+        else { return nil }
+        var result = DotGrid(width: text.width, height: text.height)
+        result.pixels = text.pixels
+        return result
+    }
+
+    static func scrollingText(
+        _ string: String, width: Int, height: Int, fontSize: Int, color: UInt32,
+        speed: ScrollSpeed, direction: ScrollDirection
+    ) throws -> AnimationProject? {
+        let horizontal = direction.isHorizontal
+        let contents = horizontal ? string.split(whereSeparator: \.isNewline).joined(separator: " ") : string
+        guard let text = rasterText(
+            contents, maxWidth: horizontal ? 32_768 : width, maxHeight: horizontal ? height : 32_768,
+            fontSize: fontSize, color: color, wrap: !horizontal
+        ) else { return nil }
+        let viewportLength = horizontal ? width : height
+        let textLength = horizontal ? text.width : text.height
+        let distance = viewportLength + textLength - 1
+        let minimumScrollMilliseconds = 50
+        let minimumStep = (speed.rawValue * minimumScrollMilliseconds + 999) / 1000
+        let steps = max(1, min(AnimationProject.maxFrames - 1, distance / minimumStep))
+        let frames = (0...steps).map { index in
+            let offset = index * distance / steps
+            let position = direction.increasesCoordinate ? 1 - textLength + offset : viewportLength - 1 - offset
+            let x = horizontal ? position : (width - text.width) / 2
+            let y = horizontal ? (height - text.height) / 2 : position
+            let startX = max(0, -x)
+            let endX = min(text.width, width - x)
+            let startY = max(0, -y)
+            let endY = min(text.height, height - y)
+            var frame = DotGrid(width: width, height: height)
+            if startX < endX, startY < endY {
+                for row in startY..<endY {
+                    let destination = (y + row) * width + x + startX
+                    let source = row * text.width + startX
+                    frame.pixels.replaceSubrange(
+                        destination..<(destination + endX - startX),
+                        with: text.pixels[source..<(source + endX - startX)]
+                    )
+                }
+            }
+            let delta = (index + 1) * distance / steps - offset
+            let milliseconds = index == steps ? 300 : max(
+                minimumScrollMilliseconds, Int((1000 * Double(delta) / Double(speed.rawValue)).rounded())
+            )
+            return AnimationFrame(grid: frame, milliseconds: milliseconds)
+        }
+        return try AnimationProject(frames: frames)
+    }
+
+    private static func rasterText(
+        _ string: String, maxWidth: Int, maxHeight: Int, fontSize: Int, color: UInt32, wrap: Bool = false
+    ) -> (width: Int, height: Int, pixels: [UInt32])? {
         let value = String(string.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
         guard !value.isEmpty else { return nil }
         let rows = value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
 
-        for size in stride(from: min(fontSize, maxHeight), through: 1, by: -1) {
+        for size in stride(from: min(fontSize, wrap ? maxWidth : maxHeight), through: 1, by: -1) {
             let font = NSFont(name: "HiraginoSans-W6", size: CGFloat(size))
                 ?? NSFont.systemFont(ofSize: CGFloat(size), weight: .semibold)
-            let lines = rows.map { row in
-                CTLineCreateWithAttributedString(NSAttributedString(
+            let lines = rows.flatMap { row in
+                let attributed = NSAttributedString(
                     string: String(row), attributes: [.font: font, .foregroundColor: NSColor.white]
-                ))
+                )
+                return wrap ? wrappedLines(attributed, width: maxWidth) : [CTLineCreateWithAttributedString(attributed)]
             }
             let bounds = lines.map { CTLineGetBoundsWithOptions($0, .useGlyphPathBounds).integral }
             let visible = bounds.indices.filter { !bounds[$0].isEmpty }
@@ -214,18 +320,38 @@ struct DotGrid: Codable, Equatable, Sendable {
                 return true
             }
             guard rendered else { return nil }
-            var result = DotGrid(width: width, height: height)
-            result.pixels = gray.map { $0 >= 103 ? color : 0 }
-            if result.pixels.contains(where: { $0 != 0 }) { return result }
+            let pixels = gray.map { $0 >= 103 ? color : 0 }
+            if pixels.contains(where: { $0 != 0 }) { return (width, height, pixels) }
         }
         return nil
     }
 
+    private static func wrappedLines(_ row: NSAttributedString, width: Int) -> [CTLine] {
+        guard row.length > 0 else { return [CTLineCreateWithAttributedString(row)] }
+        let typesetter = CTTypesetterCreateWithAttributedString(row)
+        let string = row.string as NSString
+        var lines: [CTLine] = []
+        var start = 0
+        while start < row.length {
+            let length = max(
+                CTTypesetterSuggestLineBreak(typesetter, start, Double(width)),
+                string.rangeOfComposedCharacterSequence(at: start).length
+            )
+            lines.append(CTTypesetterCreateLine(typesetter, CFRange(location: start, length: length)))
+            start += length
+        }
+        return lines
+    }
+
     static func experiment(width: Int = 64, height: Int = 64) -> DotGrid {
+        centeredMessage("実験中", width: width, height: height, color: amber)
+    }
+
+    static func centeredMessage(_ message: String, width: Int, height: Int, color: UInt32) -> DotGrid {
         var grid = DotGrid(width: width, height: height)
         if let text = text(
-            "実験中", maxWidth: max(1, width - 8),
-            maxHeight: max(1, height - 2), fontSize: 32, color: amber
+            message, maxWidth: max(1, width - 8),
+            maxHeight: max(1, height - 2), fontSize: 32, color: color
         ) {
             grid.place(text, at: grid.center(for: text))
         }

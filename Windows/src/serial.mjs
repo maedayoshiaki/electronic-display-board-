@@ -51,22 +51,25 @@ function checkError(line, version) {
     CHECKSUM: '受信内容にずれがありました。もう一度書き込んでください。',
     TIMEOUT: '制御基板への送信が時間内に完了しませんでした。',
   };
-  throw new Error(errors[line.split(' ').at(-1)] ?? `制御基板の応答: ${line}`);
+  throw new Error(errors[line.split(' ').at(-1)] ?? `制御基板の応答: ${line}`, { cause: line });
 }
 
-async function connect(link, version) {
+async function connect(link, version, signal) {
   const deadline = performance.now() + 5000;
   let ready = false;
   while (!ready && performance.now() < deadline) {
+    signal?.throwIfAborted();
     await link.write(encoder.encode(`${version} PING\n`));
     const replyDeadline = Math.min(deadline, performance.now() + 450);
     while (!ready && performance.now() < replyDeadline) {
       const line = await link.readLine(replyDeadline - performance.now());
+      signal?.throwIfAborted();
       if (line === null) break;
       if (line.startsWith(`${version} READY 64 64 `)) ready = true;
       if (line.endsWith('ERROR PANEL') || line.endsWith('ERROR STORAGE')) checkError(line, version);
     }
   }
+  signal?.throwIfAborted();
   if (!ready) {
     const errors = {
       'LED64/1': '掲示板から応答がありません。USBポートとファームウェアを確認してください。',
@@ -95,23 +98,45 @@ async function connect(link, version) {
   };
 }
 
-export async function sendFrames(link, frames, brightness, order, progress = () => {}) {
+export async function sendFrames(
+  link, frames, brightness, order, progress = () => {}, { signal, willCommit = () => {} } = {},
+) {
   const animated = frames.length > 1;
   const version = animated ? 'LED64/2' : 'LED64/1';
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
-  const exchange = await connect(link, version);
+  const exchange = await connect(link, version, signal);
+  const beginSaving = () => {
+    signal?.throwIfAborted();
+    willCommit();
+  };
+  signal?.throwIfAborted();
   if (!animated) {
     const bytes = packPixels(frames[0].grid, false, order);
     const crc = checksum(bytes);
+    // The legacy receiver saves the still as soon as the full payload arrives.
+    beginSaving();
     await exchange(`FRAME ${crc} ${brightness} 0`, `OK ${crc}`, bytes);
     return;
   }
+  if (frames.some(item => item.milliseconds < 50)) {
+    try {
+      await exchange('TIMING', 'TIMING 1 60000');
+    } catch (error) {
+      if (error.cause === 'LED64/2 ERROR COMMAND') {
+        throw new Error('50 ms未満のフレームを送るには、ESP32-LEDPROの受信用プログラムを更新してください。');
+      }
+      throw error;
+    }
+  }
+  signal?.throwIfAborted();
   await exchange(`BEGIN ${frames.length} ${brightness} 0`, 'OPEN');
   for (const [index, item] of frames.entries()) {
+    signal?.throwIfAborted();
     const bytes = packPixels(item.grid, true, order);
     await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
     progress(index + 1, frames.length);
   }
+  beginSaving();
   await exchange('COMMIT', `OK ${frames.length}`);
 }
 
@@ -153,8 +178,9 @@ export async function sendMirror(link, brightness, order, readFrame, signal, onR
   }
 }
 
-export function writePanel(port, frames, brightness, order, progress) {
-  return withPort(port, link => sendFrames(link, frames, brightness, order, progress));
+export function writePanel(port, frames, brightness, order, progress, options) {
+  options?.signal?.throwIfAborted();
+  return withPort(port, link => sendFrames(link, frames, brightness, order, progress, options));
 }
 
 export function mirrorPanel(port, brightness, order, readFrame, signal, onReady) {

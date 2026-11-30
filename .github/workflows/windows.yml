@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - 'Windows/**'
+      - 'Tools/align_faces.py'
       - '.github/workflows/windows.yml'
 
 permissions:

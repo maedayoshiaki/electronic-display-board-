@@ -35,6 +35,7 @@ final class EditorState {
     private var lastCell: Cell?
     var tool: Tool = .pen
     var color = DotGrid.amber
+    var brushSize = 1
     var message: String?
     var problem: String?
     var canUndo: Bool { !past.isEmpty }
@@ -43,6 +44,8 @@ final class EditorState {
     var milliseconds: Int { project.frames[selection].milliseconds }
     var canAddFrame: Bool { project.frames.count < AnimationProject.maxFrames }
     var imagePlacement: ImagePlacement? { project.frames[selection].image?.placement }
+    var faceZoom: Int? { project.frames[selection].face?.zoomPercent }
+    var faceFrameCount: Int { project.frames.lazy.filter { $0.face != nil }.count }
 
     func select(_ tool: Tool) {
         stamp = nil
@@ -51,7 +54,7 @@ final class EditorState {
 
     func replace(_ next: DotGrid) {
         stamp = nil
-        guard next != grid || imagePlacement != nil else { return }
+        guard next != grid || imagePlacement != nil || faceZoom != nil else { return }
         remember(snapshot)
         project.frames[selection] = AnimationFrame(grid: next, milliseconds: milliseconds)
     }
@@ -76,6 +79,27 @@ final class EditorState {
             remember(snapshot)
             stamp = nil
             project.frames[selection] = frame
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    func adjustFaces(zoomPercent: Int, all: Bool) {
+        guard FrameFace.zoomRange.contains(zoomPercent) else { return }
+        finishStroke()
+        let indices = project.frames.indices.filter { index in
+            (all || index == selection) && project.frames[index].face.map { $0.zoomPercent != zoomPercent } == true
+        }
+        guard !indices.isEmpty else { return }
+        do {
+            var next = project
+            for index in indices {
+                try next.frames[index].adjustFace(zoomPercent: zoomPercent)
+            }
+            remember(snapshot)
+            stamp = nil
+            project = next
+            message = "顔の倍率を \(zoomPercent)% に変更しました"
         } catch {
             problem = error.localizedDescription
         }
@@ -174,7 +198,7 @@ final class EditorState {
         guard stamp == nil else { return }
         if strokeStart == nil { strokeStart = grid }
         project.frames[selection].grid.draw(from: lastCell ?? cell, to: cell,
-                                           color: tool == .pen ? color : 0)
+                                           color: tool == .pen ? color : 0, diameter: brushSize)
         lastCell = cell
     }
 
@@ -238,25 +262,49 @@ final class EditorState {
 }
 
 struct EditorView: View {
+    private struct MirrorPreview: Identifiable {
+        let id = UUID()
+        let image: CGImage
+    }
+
     @State private var editor = EditorState()
     @State private var words = "実験中"
     @State private var textSize = 20
+    @State private var scrollSpeed: ScrollSpeed = .normal
+    @State private var scrollDirection: ScrollDirection = .left
+    @State private var registeringPreset = false
+    @State private var presetSlot: DisplayPreset = .running
     @State private var zoom = 1.0
     @State private var preview = false
     @State private var playbackStart = Date()
     @State private var importTask: Task<Void, Never>?
+    @State private var aligningFaces = false
+    @State private var faceZoom = 100.0
     @State private var imageDropTargeted = false
     @State private var imageDropID: UUID?
     @State private var resizing = false
     @State private var columns = 64
     @State private var rows = 64
     @State private var showingUSB = false
-    @State private var sending = false
+    @State private var writeTask: Task<Void, Error>?
+    @State private var stoppingWrite = false
+    @State private var committingWrite = false
     @State private var choosingMirror = false
     @State private var mirrorTask: Task<Void, Never>?
+    @State private var mirrorPreview: MirrorPreview?
+    @State private var cropContinuation: CheckedContinuation<CGRect?, Error>?
     @State private var ports: [String] = []
     @State private var selectedPort = ""
+    @State private var lastPanelPort: String?
     @AppStorage("panelBrightness") private var brightness = 64
+
+    private var sending: Bool { writeTask != nil }
+
+    private var writeButtonTitle: String {
+        if stoppingWrite { return "停止中…" }
+        if committingWrite { return "保存を確定中…" }
+        return sending ? "書き込みを停止" : "掲示板に書き込む"
+    }
 
     private let palette: [(name: String, rgb: UInt32)] = [
         ("琥珀", DotGrid.amber), ("赤", 0xFF4D57), ("緑", 0x5BDE89),
@@ -292,14 +340,17 @@ struct EditorView: View {
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    choosingMirror = false
-                    showingUSB = true
+                    if sending {
+                        stopWriting()
+                    } else {
+                        choosingMirror = false
+                        showingUSB = true
+                    }
                 } label: {
-                    Label(sending ? "書き込み中…" : "掲示板に書き込む",
-                          systemImage: "cable.connector")
+                    Label(writeButtonTitle, systemImage: sending ? "stop.circle" : "cable.connector")
                         .labelStyle(.titleAndIcon)
                 }
-                .disabled(sending || mirrorTask != nil)
+                .disabled(stoppingWrite || committingWrite || mirrorTask != nil)
                 Button {
                     if let mirrorTask {
                         mirrorTask.cancel()
@@ -315,9 +366,22 @@ struct EditorView: View {
                 .disabled(sending)
             }
         }
-        .onDisappear { mirrorTask?.cancel() }
+        .onDisappear {
+            mirrorTask?.cancel()
+            if !committingWrite { writeTask?.cancel() }
+        }
+        .onChange(of: editor.faceZoom) { _, value in
+            if let value { faceZoom = Double(value) }
+        }
         .sheet(isPresented: $showingUSB) {
             usbForm.onAppear(perform: refreshPorts)
+        }
+        .sheet(item: $mirrorPreview, onDismiss: { finishCrop(.failure(CancellationError())) }) { preview in
+            MirrorCropView(image: preview.image) { region in
+                finishCrop(.success(region))
+            } onCancel: {
+                finishCrop(.failure(CancellationError()))
+            }
         }
         .alert("操作を完了できませんでした", isPresented: Binding(
             get: { editor.problem != nil },
@@ -345,6 +409,18 @@ struct EditorView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+
+                    HStack {
+                        Text("太さ").font(.caption)
+                        Slider(value: Binding(
+                            get: { Double(editor.brushSize) },
+                            set: { editor.brushSize = Int($0) }
+                        ), in: 1...15, step: 1) { Text("ペン・消しゴムの太さ") }
+                        .labelsHidden()
+                        Text("\(editor.brushSize) ドット")
+                            .font(.caption.monospacedDigit())
+                            .frame(minWidth: 48, alignment: .trailing)
+                    }
 
                     HStack(spacing: 8) {
                         ForEach(palette, id: \.rgb) { item in
@@ -393,6 +469,19 @@ struct EditorView: View {
                             .help("グリッドをクリックした位置に文字を重ねます")
                     }
                     .disabled(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Picker("流す方向", selection: $scrollDirection) {
+                        ForEach(ScrollDirection.allCases, id: \.self) { direction in
+                            Text(direction.title).tag(direction)
+                        }
+                    }
+                    Picker("流す速度", selection: $scrollSpeed) {
+                        ForEach(ScrollSpeed.allCases, id: \.self) { speed in
+                            Text(speed.title).tag(speed)
+                        }
+                    }
+                    Button("文字を流す", action: makeScrollingText)
+                        .help("選んだ方向に文字を流すアニメーションで、全フレームを置き換えます")
+                        .disabled(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
                 Divider()
@@ -410,11 +499,43 @@ struct EditorView: View {
                         Label("画像1枚に置換…", systemImage: "photo.on.rectangle")
                     }
                     .help("すべてのフレームを画像1枚で置き換えます")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button(action: importAlignedFaces) {
+                            Label(aligningFaces ? "顔を位置合わせ中…" : "顔画像を一括で位置合わせ…", systemImage: "face.dashed")
+                        }
+                        HStack {
+                            Text("顔の倍率").font(.caption)
+                            Slider(
+                                value: $faceZoom,
+                                in: Double(FrameFace.zoomRange.lowerBound)...Double(FrameFace.zoomRange.upperBound),
+                                step: 1
+                            ) { Text("顔の倍率") }
+                            .labelsHidden()
+                            Text("\(Int(faceZoom))%")
+                                .font(.caption.monospacedDigit())
+                                .frame(minWidth: 36, alignment: .trailing)
+                        }
+                        .help("倍率を下げると、すべての顔でより広い範囲が映ります")
+                        if editor.faceFrameCount > 0 {
+                            HStack {
+                                Button("この顔に適用") {
+                                    editTimeline { editor.adjustFaces(zoomPercent: Int(faceZoom), all: false) }
+                                }
+                                .disabled(editor.faceZoom == nil)
+                                Button("全ての顔に適用") {
+                                    editTimeline { editor.adjustFaces(zoomPercent: Int(faceZoom), all: true) }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .disabled(aligningFaces || importTask != nil)
                     Button(action: importAnimation) {
                         Label(importTask != nil ? "動画を取り込み中…" : "動画・GIFを開く…",
                               systemImage: "film")
                     }
-                    .disabled(importTask != nil)
+                    .disabled(importTask != nil || aligningFaces)
                     Button {
                         words = "実験中"
                         editor.replace(.experiment(width: editor.grid.width, height: editor.grid.height))
@@ -521,6 +642,8 @@ struct EditorView: View {
                     }
             }
 
+            presetBar
+
             ImageDropArea(
                 targeted: $imageDropTargeted,
                 onDrop: importDroppedImage,
@@ -595,6 +718,37 @@ struct EditorView: View {
         return "マスをクリックして編集。画像はドロップで挿入"
     }
 
+    private var presetBar: some View {
+        HStack(spacing: 7) {
+            Text("表示切り替え").foregroundStyle(.secondary)
+            ForEach(DisplayPreset.allCases) { preset in
+                Button(preset.title) { recallPreset(preset) }
+                    .keyboardShortcut(KeyEquivalent(Character(String(preset.rawValue))))
+                    .help("「\(preset.title)」を掲示板に表示（⌘\(preset.rawValue)）")
+                    .disabled(sending || mirrorTask != nil)
+            }
+            Spacer()
+            Button("今の表示を登録…") { registeringPreset = true }
+                .disabled(!matchesPanel)
+                .popover(isPresented: $registeringPreset) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Picker("登録先", selection: $presetSlot) {
+                            ForEach(DisplayPreset.allCases) { preset in
+                                Text(preset.title).tag(preset)
+                            }
+                        }
+                        Text("今の作品の全フレームで登録先を上書きします。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("登録") { savePreset() }
+                            .keyboardShortcut(.defaultAction)
+                    }
+                    .padding(16)
+                }
+        }
+        .controlSize(.small)
+    }
+
     private var sizeForm: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("グリッドの大きさ").font(.headline)
@@ -648,7 +802,7 @@ struct EditorView: View {
                     .frame(width: 36, alignment: .trailing)
             }
             if choosingMirror {
-                Text("選んだ画面やウインドウを掲示板に映します。停止すると元の表示に戻ります。")
+                Text("画面やウインドウを選んだあと、プレビューで映す範囲を指定できます。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if !matchesPanel {
@@ -662,7 +816,7 @@ struct EditorView: View {
                 Spacer()
                 Button(choosingMirror ? "共有する画面を選ぶ" : "書き込む") {
                     if choosingMirror { startMirroring() }
-                    else { sendToPanel() }
+                    else { sendToPanel(port: selectedPort) }
                 }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
@@ -717,7 +871,7 @@ struct EditorView: View {
                 .textFieldStyle(.roundedBorder)
                 .monospacedDigit()
                 .frame(width: 62)
-                .help("50〜60000ミリ秒")
+                .help("1〜60000ミリ秒")
                 Text("ms").foregroundStyle(.secondary)
             }
             .controlSize(.small)
@@ -805,6 +959,62 @@ struct EditorView: View {
         editor.prepareText(words, size: textSize, center: center)
     }
 
+    private func makeScrollingText() {
+        do {
+            guard let project = try DotGrid.scrollingText(
+                words, width: editor.grid.width, height: editor.grid.height,
+                fontSize: textSize, color: editor.color, speed: scrollSpeed, direction: scrollDirection
+            ) else {
+                editor.problem = "流す文字を描画できませんでした。文字やサイズを調整してください。"
+                return
+            }
+            cancelAnimationImport()
+            editor.finishStroke()
+            editor.load(project)
+            playbackStart = .now
+            preview = true
+            editor.message = "文字スクロールを \(project.frames.count) フレームで作成しました"
+        } catch {
+            editor.problem = error.localizedDescription
+        }
+    }
+
+    private func savePreset() {
+        guard matchesPanel else { return }
+        do {
+            editor.finishStroke()
+            try presetSlot.save(editor.project)
+            registeringPreset = false
+            editor.message = "今の表示を「\(presetSlot.title)」に登録しました"
+        } catch {
+            editor.problem = error.localizedDescription
+        }
+    }
+
+    private func recallPreset(_ preset: DisplayPreset) {
+        guard !sending, mirrorTask == nil, !showingUSB else { return }
+        do {
+            let project = try preset.load()
+            cancelAnimationImport()
+            editor.finishStroke()
+            editTimeline { editor.load(project) }
+            if project.frames.count > 1 {
+                playbackStart = .now
+                preview = true
+            }
+            editor.message = "「\(preset.title)」を開きました"
+            refreshPorts()
+            if let port = lastPanelPort, ports.contains(port) {
+                sendToPanel(port: port)
+            } else {
+                choosingMirror = false
+                showingUSB = true
+            }
+        } catch {
+            editor.problem = error.localizedDescription
+        }
+    }
+
     private func refreshPorts() {
         ports = SerialLink.ports()
         if !ports.contains(selectedPort) {
@@ -812,26 +1022,51 @@ struct EditorView: View {
         }
     }
 
-    private func sendToPanel() {
+    private func sendToPanel(port: String) {
+        guard !sending, mirrorTask == nil else { return }
         let project = editor.project
-        let port = selectedPort
         let brightness = brightness
         showingUSB = false
-        sending = true
         editor.message = "掲示板に書き込み中（\(project.frames.count)フレーム）…"
 
-        Task {
-            defer { sending = false }
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try SerialLink.send(project, port: port, brightness: brightness)
-                }.value
-                editor.message = "掲示板に表示を保存しました"
-            } catch {
-                editor.message = "掲示板への書き込みを完了できませんでした"
-                editor.problem = error.localizedDescription
+        let worker = Task.detached(priority: .userInitiated) {
+            try await SerialLink.send(project, port: port, brightness: brightness) { sent, total in
+                if !stoppingWrite {
+                    editor.message = "掲示板に書き込み中  \(sent) / \(total) フレーム"
+                }
+            } willCommit: {
+                committingWrite = true
+                editor.message = "掲示板で保存を確定中…"
             }
         }
+        writeTask = worker
+        Task {
+            defer {
+                writeTask = nil
+                stoppingWrite = false
+                committingWrite = false
+            }
+            do {
+                try await worker.value
+                lastPanelPort = port
+                editor.message = "掲示板に表示を保存しました"
+            } catch {
+                if worker.isCancelled {
+                    editor.message = "書き込みを停止しました"
+                } else {
+                    if lastPanelPort == port { lastPanelPort = nil }
+                    editor.message = "掲示板への書き込みを完了できませんでした"
+                    editor.problem = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func stopWriting() {
+        guard let writeTask, !stoppingWrite, !committingWrite else { return }
+        stoppingWrite = true
+        editor.message = "書き込みを停止中…"
+        writeTask.cancel()
     }
 
     private func startMirroring() {
@@ -842,9 +1077,10 @@ struct EditorView: View {
         mirrorTask = Task {
             defer { mirrorTask = nil }
             do {
-                try await ScreenMirror.run(port: port, brightness: brightness) {
+                try await ScreenMirror.run(port: port, brightness: brightness, chooseRegion: chooseCrop) {
                     Task { @MainActor in
                         if mirrorTask?.isCancelled == false {
+                            lastPanelPort = port
                             editor.message = "画面を掲示板にミラーリング中"
                         }
                     }
@@ -857,6 +1093,25 @@ struct EditorView: View {
                 editor.problem = error.localizedDescription
             }
         }
+    }
+
+    private func chooseCrop(_ image: CGImage) async throws -> CGRect? {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation {
+                cropContinuation = $0
+                mirrorPreview = MirrorPreview(image: image)
+            }
+        } onCancel: {
+            Task { @MainActor in finishCrop(.failure(CancellationError())) }
+        }
+    }
+
+    private func finishCrop(_ result: Result<CGRect?, Error>) {
+        guard let continuation = cropContinuation else { return }
+        cropContinuation = nil
+        mirrorPreview = nil
+        continuation.resume(with: result)
     }
 
     private func openProject() {
@@ -885,6 +1140,7 @@ struct EditorView: View {
             let project = editor.project
             let data = project.frames.count == 1
                 && project.frames[0].milliseconds == 500 && project.frames[0].image == nil
+                && project.frames[0].face == nil
                 ? try encoder.encode(editor.grid) : try encoder.encode(project)
             try data.write(to: url, options: .atomic)
             editor.message = "\(url.lastPathComponent) に保存しました"
@@ -943,6 +1199,44 @@ struct EditorView: View {
             } catch {
                 editor.message = nil
                 editor.problem = error.localizedDescription
+            }
+        }
+    }
+
+    private func importAlignedFaces() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.jpeg, .png]
+        panel.allowsMultipleSelection = true
+        panel.message = "顔が1人ずつ写ったJPEGまたはPNGを2〜\(AnimationProject.maxFrames)枚選んでください。"
+        guard panel.runModal() == .OK else { return }
+        let images = panel.urls
+        guard (2...AnimationProject.maxFrames).contains(images.count) else {
+            editor.problem = "顔画像を2〜\(AnimationProject.maxFrames)枚選んでください。"
+            return
+        }
+        alignFaces(images)
+    }
+
+    private func alignFaces(_ images: [URL]) {
+        let previous = editor.project
+        let zoom = Int(faceZoom)
+        aligningFaces = true
+        editor.message = "顔画像\(images.count)枚を位置合わせ中…"
+        Task {
+            defer { aligningFaces = false }
+            do {
+                let project = try await FaceRegistration.align(images, zoomPercent: zoom)
+                guard editor.project == previous else {
+                    editor.message = "編集中のフレームが変わったため、位置合わせの結果を開けませんでした"
+                    return
+                }
+                editTimeline { editor.load(project) }
+                playbackStart = .now
+                preview = true
+                editor.message = "顔画像を\(project.frames.count)フレームで読み込みました（倍率\(zoom)%）"
+            } catch {
+                editor.problem = error.localizedDescription
+                editor.message = nil
             }
         }
     }
@@ -1042,9 +1336,13 @@ private struct GridCanvas: View {
                     }
                     context.fill(dots, with: .color(.white.opacity(0.72)))
                 } else {
-                    let box = CGRect(x: CGFloat(hover.x) * cellSize, y: CGFloat(hover.y) * cellSize,
-                                     width: cellSize, height: cellSize).insetBy(dx: 0.5, dy: 0.5)
-                    context.stroke(Path(box), with: .color(.white.opacity(0.78)), lineWidth: 1)
+                    var footprint = Path()
+                    for offset in DotGrid.brushOffsets(diameter: editor.brushSize) {
+                        let x = hover.x + offset.x, y = hover.y + offset.y
+                        footprint.addRect(CGRect(x: CGFloat(x) * cellSize, y: CGFloat(y) * cellSize,
+                                                 width: cellSize, height: cellSize))
+                    }
+                    context.fill(footprint, with: .color(.white.opacity(0.20)))
                 }
             }
         }

@@ -27,6 +27,10 @@
           <button id="pen" aria-pressed="true">ペン</button>
           <button id="eraser" aria-pressed="false">消しゴム</button>
         </div>
+        <label class="field" title="ペンと消しゴムの太さ">太さ
+          <input id="brush-size" type="range" min="1" max="15" step="1" value="1">
+          <output id="brush-size-value" for="brush-size">1 ドット</output>
+        </label>
         <div class="swatches" aria-label="描画色">
           <button data-color="ffc052" class="amber" aria-label="琥珀"></button>
           <button data-color="ff4d57" class="red" aria-label="赤"></button>
@@ -45,10 +49,33 @@
           <button id="center-text">中央に置換</button>
           <button id="place-text">位置を指定</button>
         </div>
+        <label class="field">流す方向
+          <select id="scroll-direction">
+            <option value="left">右から左</option>
+            <option value="right">左から右</option>
+            <option value="up">下から上</option>
+            <option value="down">上から下</option>
+          </select>
+        </label>
+        <label class="field">流す速度
+          <select id="scroll-speed">
+            <option value="12">ゆっくり</option>
+            <option value="24" selected>標準</option>
+            <option value="40">速い</option>
+          </select>
+        </label>
+        <button id="scroll-text" title="文字スクロールで全フレームを置き換える">文字を流す</button>
       </section>
       <section>
         <h2>画像・動画</h2>
         <button id="image">画像で置換…</button>
+        <button id="align-faces">顔画像を一括で位置合わせ…</button>
+        <label class="field" title="倍率を下げると、すべての顔でより広い範囲が映ります">顔の倍率
+          <input id="face-zoom" type="range" min="25" max="100" step="1" value="100">
+          <output id="face-zoom-value" for="face-zoom">100%</output>
+        </label>
+        <button id="apply-face-zoom" hidden>この顔に適用</button>
+        <button id="apply-all-face-zoom" hidden>全ての顔に適用</button>
         <button id="movie">動画・GIFを開く…</button>
         <button id="preset">「実験中」に戻す</button>
         <button id="clear">このフレームを消す</button>
@@ -66,10 +93,18 @@
           <button id="preview" aria-pressed="false">プレビュー</button>
         </div>
       </div>
+      <div class="preset-bar" aria-label="表示切り替え">
+        <span>表示切り替え</span>
+        <button data-preset="1" title="掲示板に表示 (Ctrl+1)" aria-keyshortcuts="Control+1">準備中</button>
+        <button data-preset="2" title="掲示板に表示 (Ctrl+2)" aria-keyshortcuts="Control+2">実験中</button>
+        <button data-preset="3" title="掲示板に表示 (Ctrl+3)" aria-keyshortcuts="Control+3">完了</button>
+        <button id="register-preset">今の表示を登録…</button>
+      </div>
       <div class="viewport">
         <div id="panel" class="panel">
           <canvas id="matrix" aria-label="LEDパネルの編集グリッド"></canvas>
           <div class="grid-lines" aria-hidden="true"></div>
+          <div id="brush-outline" aria-hidden="true" hidden></div>
         </div>
       </div>
       <p id="hint">クリックまたはドラッグでドットを編集</p>
@@ -84,7 +119,7 @@
       <button id="left" title="前へ移動" aria-label="前へ移動">←</button>
       <button id="right" title="後へ移動" aria-label="後へ移動">→</button>
       <button id="remove">削除</button>
-      <label class="field duration">表示時間 <input id="duration" type="number" min="50" max="60000" step="1"> ms</label>
+      <label class="field duration">表示時間 <input id="duration" type="number" min="1" max="60000" step="1"> ms</label>
     </div>
     <div id="frames"></div>
   </section>
@@ -118,6 +153,36 @@
     <h2>掲示板に映す画面を選ぶ</h2>
     <label>画面・ウインドウ <select id="screens"></select></label>
     <div class="dialog-actions"><button id="cancel-screen">キャンセル</button><button id="confirm-screen" class="primary">共有する</button></div>
+  </dialog>
+  <dialog id="crop-dialog" aria-labelledby="crop-title">
+    <h2 id="crop-title">掲示板に映す範囲</h2>
+    <p>ドラッグで正方形の枠を作ると、その範囲を64 × 64ドットに拡大します。</p>
+    <div id="crop-preview">
+      <canvas id="crop-image" aria-label="共有画面のプレビュー"></canvas>
+      <div id="crop-box" hidden></div>
+    </div>
+    <div class="dialog-actions">
+      <button id="cancel-crop">キャンセル</button>
+      <button id="reset-crop">画面全体に戻す</button>
+      <button id="confirm-crop" class="primary">画面全体を映す</button>
+    </div>
+  </dialog>
+  <dialog id="preset-dialog">
+    <form id="preset-form">
+      <h2>今の表示を登録</h2>
+      <label>登録先
+        <select id="preset-slot">
+          <option value="1">準備中</option>
+          <option value="2" selected>実験中</option>
+          <option value="3">完了</option>
+        </select>
+      </label>
+      <p class="dialog-hint">今の作品の全フレームで登録先を上書きします。</p>
+      <div class="dialog-actions">
+        <button type="button" id="cancel-preset">キャンセル</button>
+        <button id="save-preset" class="primary">登録</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="size-dialog">
     <form id="size-form">

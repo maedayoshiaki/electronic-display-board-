@@ -13,7 +13,12 @@ enum SerialLink {
         }.sorted().map { "/dev/" + $0 }
     }
 
-    static func send(_ project: AnimationProject, port: String, brightness: Int) throws {
+    static func send(
+        _ project: AnimationProject, port: String, brightness: Int,
+        progress: @MainActor @Sendable (Int, Int) -> Void = { _, _ in },
+        willCommit: @MainActor @Sendable () -> Void = {}
+    ) async throws {
+        try Task.checkCancellation()
         let grid = project.frames[0].grid
         guard grid.width == width, grid.height == height else { throw LinkError.dimensions }
         guard (8...128).contains(brightness) else { throw LinkError.brightness }
@@ -22,10 +27,11 @@ enum SerialLink {
 
         if project.frames.count == 1 {
             try serial.handshake(version: "LED64/1")
-            try sendStill(grid, over: serial, brightness: brightness)
+            try await sendStill(grid, over: serial, brightness: brightness, willCommit: willCommit)
         } else {
             try serial.handshake(version: "LED64/2")
-            try sendAnimation(project, over: serial, brightness: brightness)
+            try await sendAnimation(project, over: serial, brightness: brightness,
+                                    progress: progress, willCommit: willCommit)
         }
     }
 
@@ -76,7 +82,10 @@ enum SerialLink {
         return encoded.count < pixels.count ? encoded : Data(pixels)
     }
 
-    private static func sendStill(_ grid: DotGrid, over serial: SerialPort, brightness: Int) throws {
+    private static func sendStill(
+        _ grid: DotGrid, over serial: SerialPort, brightness: Int,
+        willCommit: @MainActor @Sendable () -> Void
+    ) async throws {
         var frame = Data(capacity: grid.pixels.count * 3)
         for pixel in grid.pixels {
             frame.append(UInt8(truncatingIfNeeded: pixel >> 16))
@@ -84,17 +93,31 @@ enum SerialLink {
             frame.append(UInt8(truncatingIfNeeded: pixel))
         }
         let check = String(format: "%08X", crc32(frame))
+        // The legacy receiver saves the still frame as soon as its payload is complete.
+        try await beginSaving(willCommit)
         try serial.exchange("LED64/1 FRAME \(check) \(brightness) 0",
                             payload: frame, expecting: "LED64/1 OK \(check)")
     }
 
     private static func sendAnimation(
-        _ project: AnimationProject, over serial: SerialPort, brightness: Int
-    ) throws {
+        _ project: AnimationProject, over serial: SerialPort, brightness: Int,
+        progress: @MainActor @Sendable (Int, Int) -> Void,
+        willCommit: @MainActor @Sendable () -> Void
+    ) async throws {
         let version = "LED64/2"
+        try Task.checkCancellation()
+        if project.frames.contains(where: { $0.milliseconds < 50 }) {
+            do {
+                try serial.exchange("\(version) TIMING", expecting: "\(version) TIMING 1 60000")
+            } catch LinkError.controller(let reply) where reply == "\(version) ERROR COMMAND" {
+                throw LinkError.fastAnimationReceiver
+            }
+        }
+        try Task.checkCancellation()
         try serial.exchange("\(version) BEGIN \(project.frames.count) \(brightness) 0",
                             expecting: "\(version) OPEN")
         for (index, frame) in project.frames.enumerated() {
+            try Task.checkCancellation()
             var pixels = Data(capacity: frame.grid.pixels.count * 2)
             for rgb in frame.grid.pixels {
                 let rgb565 = (rgb >> 8 & 0xF800) | (rgb >> 5 & 0x07E0) | (rgb >> 3 & 0x001F)
@@ -102,10 +125,20 @@ enum SerialLink {
                 pixels.append(UInt8(truncatingIfNeeded: rgb565 >> 8))
             }
             let crc = String(format: "%08X", crc32(pixels))
+            try Task.checkCancellation()
+            // Finish this packet even if stopping is requested, so the receiver is ready for a retry.
             try serial.exchange("\(version) FRAME \(frame.milliseconds) \(crc)", payload: pixels,
                                 expecting: "\(version) STORED \(index + 1)")
+            await progress(index + 1, project.frames.count)
         }
+        try await beginSaving(willCommit)
         try serial.exchange("\(version) COMMIT", expecting: "\(version) OK \(project.frames.count)")
+    }
+
+    @MainActor
+    private static func beginSaving(_ willCommit: @MainActor @Sendable () -> Void) throws {
+        try Task.checkCancellation()
+        willCommit()
     }
 
     private static func crc32(_ frame: Data) -> UInt32 {
@@ -150,15 +183,18 @@ private final class SerialPort {
     func handshake(version: String) throws {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
+            try Task.checkCancellation()
             try write(Data("\(version) PING\n".utf8), until: deadline)
             let replyDeadline = min(deadline, Date().addingTimeInterval(0.45))
             while let line = try readLine(until: replyDeadline) {
+                try Task.checkCancellation()
                 if line.hasPrefix("\(version) READY 64 64 ") { return }
                 if line == "\(version) ERROR PANEL" || line == "\(version) ERROR STORAGE" {
                     throw LinkError.controller(line)
                 }
             }
         }
+        try Task.checkCancellation()
         switch version {
         case "LED64/2": throw LinkError.animationReceiver
         case "LED64/3": throw LinkError.mirrorReceiver
@@ -235,7 +271,7 @@ private final class SerialPort {
 
 enum LinkError: LocalizedError {
     case dimensions, brightness, disconnected, noReceiver, animationReceiver, mirrorReceiver
-    case noAcknowledgment, writeTimeout, noScreenFrames
+    case noAcknowledgment, writeTimeout, noScreenFrames, fastAnimationReceiver
     case controller(String)
     case system(String, Int32)
 
@@ -246,6 +282,7 @@ enum LinkError: LocalizedError {
         case .disconnected: "USBポートが見つかりません。ケーブルを接続して一覧を更新してください。"
         case .noReceiver: "掲示板の受信用プログラムから応答がありません。USBポートと初回セットアップを確認してください。"
         case .animationReceiver: "動画と点滅の書き込みには、ESP32-LEDPROの受信用プログラムを更新してください。"
+        case .fastAnimationReceiver: "50 ms未満のフレームを送るには、ESP32-LEDPROの受信用プログラムを更新してください。"
         case .mirrorReceiver: "画面ミラーリングには、対応版のESP32ファームウェアが必要です。"
         case .noScreenFrames: "共有した画面の映像を取得できませんでした。"
         case .noAcknowledgment: "書き込みの完了応答が届きませんでした。表示を確認してから再試行してください。"

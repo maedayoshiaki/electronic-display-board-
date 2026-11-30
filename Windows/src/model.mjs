@@ -1,7 +1,12 @@
 export const maxFrames = 96;
 export const defaultDuration = 500;
+export const minDuration = 1;
 export const maxDuration = 60_000;
 export const amber = 0xffc052;
+export const minFaceZoom = 25;
+export const maxFaceZoom = 100;
+export const faceSourceSize = 256;
+export const maxFaceSourceBytes = 210_000;
 
 export function grid(width, height) {
   return { width, height, pixels: Array(width * height).fill(0) };
@@ -35,23 +40,38 @@ function validGrid(grid) {
     grid.pixels.every(pixel => validInteger(pixel, 0, 0xffffff));
 }
 
+function validFace(face, pixelCount) {
+  return face && typeof face.source === 'string' && face.source.startsWith('iVBORw0KGgo') &&
+    validInteger(face.source.length, 32, Math.ceil(maxFaceSourceBytes / 3) * 4) &&
+    validInteger(face.zoomPercent, minFaceZoom, maxFaceZoom) &&
+    face.overrides && typeof face.overrides === 'object' && !Array.isArray(face.overrides) &&
+    Object.entries(face.overrides).every(([index, pixel]) =>
+      String(Number(index)) === index && validInteger(Number(index), 0, pixelCount - 1) &&
+      validInteger(pixel, 0, 0xffffff));
+}
+
 export function decodeProject(text) {
   const value = JSON.parse(text);
   const frames = validGrid(value) ? [frame(value)] : value?.frames;
   if (!Array.isArray(frames) || frames.length === 0 || frames.length > maxFrames ||
       !frames.every(item => item && validGrid(item.grid) &&
         item.grid.width === frames[0].grid.width && item.grid.height === frames[0].grid.height &&
-        validInteger(item.milliseconds, 50, maxDuration))) {
-    throw new Error('グリッド、フレーム数、または表示時間が正しくありません。');
+        validInteger(item.milliseconds, minDuration, maxDuration) &&
+        (item.face == null || validFace(item.face, item.grid.pixels.length)))) {
+    throw new Error('グリッド、フレーム、または表示時間のデータが正しくありません。');
   }
-  return frames.map(item => frame({
-    width: item.grid.width, height: item.grid.height, pixels: item.grid.pixels,
-  }, item.milliseconds));
+  return frames.map(item => {
+    const next = frame({
+      width: item.grid.width, height: item.grid.height, pixels: item.grid.pixels,
+    }, item.milliseconds);
+    if (item.face) next.face = item.face;
+    return next;
+  });
 }
 
 export function encodeProject(frames) {
   const first = frames[0];
-  return JSON.stringify(frames.length === 1 && first.milliseconds === defaultDuration
+  return JSON.stringify(frames.length === 1 && first.milliseconds === defaultDuration && !first.face
     ? first.grid : { frames });
 }
 
@@ -65,7 +85,31 @@ export function resizeGrid(old, width, height) {
   return result;
 }
 
-export function drawLine(grid, start, end, color) {
+export function applyPixelEdits(item, edited) {
+  if (!item.face) return { ...item, grid: edited };
+  const overrides = { ...item.face.overrides };
+  for (const [index, pixel] of edited.pixels.entries()) {
+    if (pixel !== item.grid.pixels[index]) overrides[index] = pixel;
+  }
+  return { ...item, grid: edited, face: { ...item.face, overrides } };
+}
+
+export function brushOffsets(diameter) {
+  const size = Math.max(1, Math.min(15, diameter));
+  const first = -Math.floor((size - 1) / 2);
+  const center = 1 - size % 2;
+  const cells = [];
+  for (let y = first; y < first + size; y++) {
+    for (let x = first; x < first + size; x++) {
+      const dx = 2 * x - center, dy = 2 * y - center;
+      if (dx * dx + dy * dy <= size * size) cells.push({ x, y });
+    }
+  }
+  return cells;
+}
+
+export function drawLine(grid, start, end, color, diameter = 1) {
+  const brush = brushOffsets(diameter);
   let { x, y } = start;
   const dx = Math.abs(end.x - x);
   const dy = -Math.abs(end.y - y);
@@ -73,7 +117,12 @@ export function drawLine(grid, start, end, color) {
   const stepY = y < end.y ? 1 : -1;
   let error = dx + dy;
   while (true) {
-    grid.pixels[y * grid.width + x] = color;
+    for (const offset of brush) {
+      const column = x + offset.x, row = y + offset.y;
+      if (column >= 0 && column < grid.width && row >= 0 && row < grid.height) {
+        grid.pixels[row * grid.width + column] = color;
+      }
+    }
     if (x === end.x && y === end.y) return;
     const twice = 2 * error;
     if (twice >= dy) {
@@ -98,6 +147,54 @@ export function stampGrid(target, stamp, x, y) {
     }
   }
   return result;
+}
+
+export function scrollFrames(stamp, width, height, speed, direction = 'left') {
+  const horizontal = direction === 'left' || direction === 'right';
+  const forward = direction === 'right' || direction === 'down';
+  const viewportLength = horizontal ? width : height;
+  const textLength = horizontal ? stamp.width : stamp.height;
+  const distance = viewportLength + textLength - 1;
+  const minimumScrollMilliseconds = 50;
+  const minimumStep = Math.ceil(speed * minimumScrollMilliseconds / 1000);
+  const steps = Math.max(1, Math.min(maxFrames - 1, Math.floor(distance / minimumStep)));
+  return Array.from({ length: steps + 1 }, (_, index) => {
+    const offset = Math.floor(index * distance / steps);
+    const position = forward ? 1 - textLength + offset : viewportLength - 1 - offset;
+    const x = horizontal ? position : Math.floor((width - stamp.width) / 2);
+    const y = horizontal ? Math.floor((height - stamp.height) / 2) : position;
+    const startX = Math.max(0, -x), endX = Math.min(stamp.width, width - x);
+    const startY = Math.max(0, -y), endY = Math.min(stamp.height, height - y);
+    const target = grid(width, height);
+    for (let row = startY; row < endY; row++) {
+      for (let col = startX; col < endX; col++) {
+        target.pixels[(y + row) * width + x + col] = stamp.pixels[row * stamp.width + col];
+      }
+    }
+    const delta = Math.floor((index + 1) * distance / steps) - offset;
+    return frame(target, index === steps ? 300 : Math.max(minimumScrollMilliseconds, Math.round(1000 * delta / speed)));
+  });
+}
+
+export function squareSelection(start, end, width, height) {
+  const left = end.x < start.x;
+  const up = end.y < start.y;
+  const side = Math.min(Math.max(Math.abs(end.x - start.x), Math.abs(end.y - start.y)),
+    left ? start.x : width - start.x, up ? start.y : height - start.y);
+  return side < 4 ? null : {
+    x: (start.x - (left ? side : 0)) / width, y: (start.y - (up ? side : 0)) / height,
+    width: side / width, height: side / height,
+  };
+}
+
+export function pixelRegion(region, width, height) {
+  const side = Math.max(1, Math.min(width, height, Math.round(Math.min(region.width * width, region.height * height))));
+  const x = Math.round((region.x + region.width / 2) * width - side / 2);
+  const y = Math.round((region.y + region.height / 2) * height - side / 2);
+  return {
+    x: Math.min(width - side, Math.max(0, x)), y: Math.min(height - side, Math.max(0, y)),
+    width: side, height: side,
+  };
 }
 
 export function frameIndexAt(frames, elapsed) {
