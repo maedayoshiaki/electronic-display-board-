@@ -1,9 +1,15 @@
 #include <Arduino.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include <LittleFS.h>
+#include <NimBLEDevice.h>
+#include <Preferences.h>
+#include <esp_bt.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/stream_buffer.h>
 #include <soc/i2s_reg.h>
 #include <soc/soc.h>
+#include <stdarg.h>
 
 namespace {
 constexpr int kWidth = 64;
@@ -12,6 +18,7 @@ constexpr size_t kFrameBytes = kWidth * kHeight * 3;
 constexpr size_t kAnimationFrameBytes = kWidth * kHeight * 2;
 constexpr size_t kLiveFrameBytes = kWidth * kHeight;
 constexpr size_t kAnimationHeaderBytes = 8;
+constexpr size_t kStillFileBytes = 2 + 4 + kFrameBytes;
 constexpr unsigned int kMaxFrames = 96;
 constexpr unsigned int kMinFrameMilliseconds = 1;
 constexpr unsigned int kMaxFrameMilliseconds = 60000;
@@ -22,18 +29,54 @@ constexpr char kAnimationPath[] = "/scene.bin";
 constexpr char kAnimationTemp[] = "/scene.tmp";
 constexpr uint8_t kAnimationMagic[] = {'L', 'E', 'D', '2'};
 
-enum class Reception { none, still, animation, live };
+constexpr int kPresetCount = 8;
+constexpr size_t kMaxNameBytes = 48;
+constexpr size_t kCommandBytes = 192;
+constexpr int kNormalView = 0;
+// ESP32-LEDPRO switches: SW3 is GPIO35 and SW1 (LOAD) is GPIO0. Both have external
+// pull-up resistors and read low while pressed.
+constexpr int kNextButtonPin = 35;
+constexpr int kPreviousButtonPin = 0;
+constexpr unsigned long kDebounceMs = 40;
+constexpr size_t kBleBufferBytes = 4096;
+constexpr TickType_t kBleWriteWait = pdMS_TO_TICKS(3000);
+constexpr char kServiceUUID[] = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
+constexpr char kReceiveUUID[] = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
+constexpr char kTransmitUUID[] = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
+
+enum class Reception { none, still, animation, live, presetStill };
+enum class Source { usb, ble };
+
+struct Input {
+  char command[kCommandBytes];
+  size_t length = 0;
+  bool discard = false;
+};
+
+struct Button {
+  int pin;
+  int direction;
+  bool reading;
+  bool stable;
+  unsigned long changedAt;
+};
 
 MatrixPanel_I2S_DMA* matrix = nullptr;
 bool panelReady = false;
 bool storageReady = false;
 fs::LittleFSFS animationStorage;
 bool animationReady = false;
+fs::LittleFSFS presetStorage;
+bool presetReady = false;
+Preferences settings;
+bool settingsReady = false;
 bool hasFrame = false;
 uint32_t activeCRC = 0;
-char command[96];
-size_t commandLength = 0;
-bool discardLine = false;
+const char* command = "";
+Input usbInput;
+Input bleInput;
+Source replySource = Source::usb;
+Source receivingSource = Source::usb;
 uint8_t frame[kFrameBytes];
 size_t received = 0;
 Reception receiving = Reception::none;
@@ -43,10 +86,17 @@ unsigned int brightness = 64;
 unsigned int swapGreenBlue = 0;
 
 File draft;
+Source draftSource = Source::usb;
+int draftSlot = 0;
+uint8_t draftName[kMaxNameBytes];
+size_t draftNameLength = 0;
 unsigned int draftFrames = 0;
 unsigned int writtenFrames = 0;
 unsigned int frameDuration = 0;
 unsigned long draftActivity = 0;
+int pendingSlot = 0;
+unsigned int pendingBrightness = 64;
+unsigned int pendingSwap = 0;
 File playing;
 unsigned int playingFrames = 0;
 unsigned int playingIndex = 0;
@@ -57,11 +107,24 @@ int64_t cycleStartedUs = 0;
 int64_t lastCycleUs = 0;
 unsigned int cycleRequestedMs = 0;
 unsigned int lastCycleRequestedMs = 0;
-uint8_t playbackPixels[kAnimationFrameBytes];
 bool liveActive = false;
+Source liveSource = Source::usb;
 bool liveSwap = false;
 size_t livePacketBytes = 0;
 unsigned long liveActivity = 0;
+int activeView = kNormalView;
+
+Button buttons[] = {
+    {kNextButtonPin, 1, false, false, 0},
+    {kPreviousButtonPin, -1, false, false, 0},
+};
+
+NimBLEServer* bleServer = nullptr;
+NimBLECharacteristic* bleTransmit = nullptr;
+StreamBufferHandle_t bleReceived = nullptr;
+volatile bool bleConnected = false;
+volatile bool bleDisconnected = false;
+volatile uint16_t bleConnection = 0;
 
 uint32_t checksum(const uint8_t* bytes, size_t count) {
   uint32_t crc = 0xFFFFFFFF;
@@ -72,6 +135,32 @@ uint32_t checksum(const uint8_t* bytes, size_t count) {
     }
   }
   return crc ^ 0xFFFFFFFF;
+}
+
+void bleSend(const char* text, size_t length) {
+  if (!bleConnected || bleTransmit == nullptr) return;
+  const uint16_t mtu = bleServer->getPeerMTU(bleConnection);
+  size_t chunk = mtu > 23 ? mtu - 3 : 20;
+  if (chunk > 180) chunk = 180;
+  for (size_t offset = 0; offset < length; offset += chunk) {
+    const size_t count = min(chunk, length - offset);
+    bleTransmit->notify(reinterpret_cast<const uint8_t*>(text + offset), count, bleConnection);
+  }
+}
+
+// Replies go back to the transport that sent the current command.
+void reply(const char* format, ...) {
+  char line[kCommandBytes];
+  va_list arguments;
+  va_start(arguments, format);
+  int length = vsnprintf(line, sizeof(line) - 1, format, arguments);
+  va_end(arguments);
+  if (length < 0) return;
+  if (length > static_cast<int>(sizeof(line)) - 2) length = sizeof(line) - 2;
+  line[length++] = '\n';
+  line[length] = '\0';
+  if (replySource == Source::usb) Serial.write(reinterpret_cast<const uint8_t*>(line), length);
+  else bleSend(line, length);
 }
 
 bool waitForPanelScan(uint32_t previousDescriptor) {
@@ -93,51 +182,58 @@ bool presentPanelBuffer() {
   return panelReady;
 }
 
-bool showFrame() {
-  matrix->setBrightness8(brightness);
+bool showFrame(unsigned int level, bool swap) {
+  matrix->setBrightness8(level);
   size_t offset = 0;
   for (int y = 0; y < kHeight; ++y) {
     for (int x = 0; x < kWidth; ++x) {
       const uint8_t red = frame[offset++];
       const uint8_t green = frame[offset++];
       const uint8_t blue = frame[offset++];
-      matrix->drawPixelRGB888(x, y, red, swapGreenBlue ? blue : green,
-                             swapGreenBlue ? green : blue);
+      matrix->drawPixelRGB888(x, y, red, swap ? blue : green, swap ? green : blue);
     }
   }
   return presentPanelBuffer();
 }
 
+// Still files hold brightness, swap flag, CRC-32 and the RGB888 pixels.
+bool readStill(fs::FS& storage, const char* path, uint8_t stored[2], uint32_t& savedCRC) {
+  File file = storage.open(path, FILE_READ);
+  return file && file.size() == kStillFileBytes &&
+         file.read(stored, 2) == 2 &&
+         file.read(reinterpret_cast<uint8_t*>(&savedCRC), sizeof(savedCRC)) == sizeof(savedCRC) &&
+         file.read(frame, sizeof(frame)) == sizeof(frame) &&
+         stored[0] >= 8 && stored[0] <= 128 && stored[1] <= 1 &&
+         checksum(frame, sizeof(frame)) == savedCRC;
+}
+
 bool readFrame() {
-  File file = LittleFS.open(kFramePath, FILE_READ);
-  uint8_t settings[2];
+  uint8_t stored[2];
   uint32_t savedCRC = 0;
-  if (!file || file.size() != sizeof(settings) + sizeof(savedCRC) + sizeof(frame) ||
-      file.read(settings, sizeof(settings)) != sizeof(settings) ||
-      file.read(reinterpret_cast<uint8_t*>(&savedCRC), sizeof(savedCRC)) != sizeof(savedCRC) ||
-      file.read(frame, sizeof(frame)) != sizeof(frame) ||
-      settings[0] < 8 || settings[0] > 128 || settings[1] > 1 ||
-      checksum(frame, sizeof(frame)) != savedCRC) {
-    return false;
-  }
-  brightness = settings[0];
-  swapGreenBlue = settings[1];
+  if (!readStill(LittleFS, kFramePath, stored, savedCRC)) return false;
+  brightness = stored[0];
+  swapGreenBlue = stored[1];
   activeCRC = savedCRC;
   return true;
 }
 
-bool saveFrame() {
-  File file = LittleFS.open(kTemporaryPath, FILE_WRITE);
+bool writeStill(fs::FS& storage, const char* temporary, const char* path, unsigned int level,
+                unsigned int swap, uint32_t crc) {
+  File file = storage.open(temporary, FILE_WRITE);
   if (!file) return false;
-  const uint8_t settings[] = {static_cast<uint8_t>(brightness), static_cast<uint8_t>(swapGreenBlue)};
+  const uint8_t stored[] = {static_cast<uint8_t>(level), static_cast<uint8_t>(swap)};
   const bool wroteAll =
-      file.write(settings, sizeof(settings)) == sizeof(settings) &&
-      file.write(reinterpret_cast<const uint8_t*>(&expectedCRC), sizeof(expectedCRC)) == sizeof(expectedCRC) &&
+      file.write(stored, sizeof(stored)) == sizeof(stored) &&
+      file.write(reinterpret_cast<const uint8_t*>(&crc), sizeof(crc)) == sizeof(crc) &&
       file.write(frame, sizeof(frame)) == sizeof(frame);
   file.close();
-  if (wroteAll && LittleFS.rename(kTemporaryPath, kFramePath)) return true;
-  LittleFS.remove(kTemporaryPath);
+  if (wroteAll && storage.rename(temporary, path)) return true;
+  storage.remove(temporary);
   return false;
+}
+
+bool saveFrame() {
+  return writeStill(LittleFS, kTemporaryPath, kFramePath, brightness, swapGreenBlue, expectedCRC);
 }
 
 bool prepareNextFrame() {
@@ -146,19 +242,24 @@ bool prepareNextFrame() {
     if (!playing.seek(kAnimationHeaderBytes)) return false;
   }
   uint8_t duration[2];
-  if (playing.read(duration, sizeof(duration)) != sizeof(duration) ||
-      playing.read(playbackPixels, sizeof(playbackPixels)) != sizeof(playbackPixels)) return false;
+  if (playing.read(duration, sizeof(duration)) != sizeof(duration)) return false;
   const unsigned int milliseconds = duration[0] | (duration[1] << 8);
   if (milliseconds < kMinFrameMilliseconds || milliseconds > kMaxFrameMilliseconds) return false;
 
-  size_t offset = 0;
-  for (int y = 0; y < kHeight; ++y) {
-    for (int x = 0; x < kWidth; ++x) {
-      const uint16_t pixel = playbackPixels[offset] | (playbackPixels[offset + 1] << 8);
-      offset += 2;
-      uint8_t red, green, blue;
-      MatrixPanel_I2S_DMA::color565to888(pixel, red, green, blue);
-      matrix->drawPixelRGB888(x, y, red, playingSwap ? blue : green, playingSwap ? green : blue);
+  // Read a few rows at a time so playback does not need a whole-frame buffer in RAM.
+  constexpr int kRowsPerRead = 4;
+  uint8_t rows[kWidth * kRowsPerRead * 2];
+  for (int top = 0; top < kHeight; top += kRowsPerRead) {
+    if (playing.read(rows, sizeof(rows)) != sizeof(rows)) return false;
+    size_t offset = 0;
+    for (int y = top; y < top + kRowsPerRead; ++y) {
+      for (int x = 0; x < kWidth; ++x) {
+        const uint16_t pixel = rows[offset] | (rows[offset + 1] << 8);
+        offset += 2;
+        uint8_t red, green, blue;
+        MatrixPanel_I2S_DMA::color565to888(pixel, red, green, blue);
+        matrix->drawPixelRGB888(x, y, red, playingSwap ? blue : green, playingSwap ? green : blue);
+      }
     }
   }
   ++playingIndex;
@@ -189,9 +290,10 @@ bool showPreparedFrame(int64_t scheduledStartUs) {
   return true;
 }
 
-bool playSavedAnimation() {
-  if (!panelReady || !animationReady) return false;
-  playing = animationStorage.open(kAnimationPath, FILE_READ);
+bool playAnimation(fs::FS& storage, const char* path) {
+  if (!panelReady) return false;
+  playing.close();
+  playing = storage.open(path, FILE_READ);
   uint8_t header[kAnimationHeaderBytes];
   if (!playing || playing.read(header, sizeof(header)) != sizeof(header) ||
       memcmp(header, kAnimationMagic, sizeof(kAnimationMagic)) != 0 ||
@@ -200,6 +302,8 @@ bool playSavedAnimation() {
     playing.close();
     return false;
   }
+  // Playback reads 512 bytes at a time, so a small stdio buffer leaves more heap for Bluetooth.
+  playing.setBufferSize(512);
   playingFrames = header[4];
   playingIndex = 0;
   playingSwap = header[6];
@@ -212,28 +316,163 @@ bool playSavedAnimation() {
   return false;
 }
 
-void discardDraft() {
-  draft.close();
-  if (animationReady) animationStorage.remove(kAnimationTemp);
+bool playSavedAnimation() {
+  return animationReady && playAnimation(animationStorage, kAnimationPath);
 }
 
-void beginReception(Reception kind, uint32_t crc) {
-  expectedCRC = crc;
-  received = 0;
-  receiving = kind;
-  receptionStarted = millis();
+void presetPath(char* path, int slot, const char* extension) {
+  snprintf(path, 16, "/p%d.%s", slot, extension);
+}
+
+bool validSlot(int slot) { return slot >= 1 && slot <= kPresetCount; }
+
+bool presetExists(int slot) {
+  if (!presetReady || !validSlot(slot)) return false;
+  char path[16];
+  presetPath(path, slot, "bin");
+  return presetStorage.exists(path);
+}
+
+// Reports whether a preset holds an animation and how many frames it has.
+bool describePreset(int slot, bool& animated, unsigned int& frames) {
+  char path[16];
+  presetPath(path, slot, "bin");
+  File file = presetStorage.open(path, FILE_READ);
+  uint8_t header[kAnimationHeaderBytes];
+  if (!file) return false;
+  if (file.size() == kStillFileBytes) {
+    animated = false;
+    frames = 1;
+    return true;
+  }
+  if (file.read(header, sizeof(header)) != sizeof(header) ||
+      memcmp(header, kAnimationMagic, sizeof(kAnimationMagic)) != 0) return false;
+  animated = true;
+  frames = header[4];
+  return true;
+}
+
+size_t readPresetName(int slot, uint8_t* name) {
+  char path[16];
+  presetPath(path, slot, "nam");
+  File file = presetStorage.open(path, FILE_READ);
+  if (!file) return 0;
+  return file.read(name, kMaxNameBytes);
+}
+
+bool writePresetName(int slot, const uint8_t* name, size_t length) {
+  char path[16];
+  presetPath(path, slot, "nam");
+  if (length == 0) {
+    if (presetStorage.exists(path)) return presetStorage.remove(path);
+    return true;
+  }
+  File file = presetStorage.open(path, FILE_WRITE);
+  if (!file) return false;
+  const bool wrote = file.write(name, length) == length;
+  file.close();
+  return wrote;
+}
+
+bool showPreset(int slot) {
+  bool animated = false;
+  unsigned int frames = 0;
+  if (!presetExists(slot) || !describePreset(slot, animated, frames)) return false;
+  char path[16];
+  presetPath(path, slot, "bin");
+  if (animated) return playAnimation(presetStorage, path);
+  uint8_t stored[2];
+  uint32_t crc = 0;
+  return readStill(presetStorage, path, stored, crc) && showFrame(stored[0], stored[1]);
+}
+
+void rememberView(int view) {
+  if (view == activeView) return;
+  activeView = view;
+  if (settingsReady) settings.putUChar("view", static_cast<uint8_t>(view));
+}
+
+bool showNormal() {
+  hasFrame = storageReady && readFrame();
+  if (playSavedAnimation() || !panelReady) return panelReady;
+  if (hasFrame) return showFrame(brightness, swapGreenBlue);
+  matrix->clearScreen();
+  return presentPanelBuffer();
+}
+
+// Shows the normal saved display or a preset, and remembers the choice across restarts.
+bool showView(int view) {
+  if (!panelReady) return false;
+  playing.close();
+  const bool shown = view == kNormalView ? showNormal() : showPreset(view);
+  if (shown) rememberView(view);
+  return shown;
 }
 
 void restoreSavedDisplay() {
   if (!panelReady) return;
-  hasFrame = storageReady && readFrame();
-  if (playSavedAnimation() || !panelReady) return;
-  if (hasFrame) {
-    showFrame();
-  } else {
-    matrix->clearScreen();
-    presentPanelBuffer();
+  if (!showView(activeView)) showView(kNormalView);
+}
+
+// Finds the next filled preset in the given direction, wrapping around. Returns 0 if none.
+int stepPreset(int direction) {
+  const int start = validSlot(activeView) ? activeView : direction > 0 ? 0 : kPresetCount + 1;
+  for (int step = 1; step <= kPresetCount; ++step) {
+    const int slot = ((start + direction * step - 1) % kPresetCount + kPresetCount) % kPresetCount + 1;
+    if (presetExists(slot)) return slot;
   }
+  return 0;
+}
+
+// While one connection is transferring, the other may only ask PING.
+bool busyFor(Source source) {
+  return (receiving != Reception::none && receivingSource != source) ||
+         (draft && draftSource != source) || (liveActive && liveSource != source);
+}
+
+bool decodeHex(const char* hex, uint8_t* bytes, size_t capacity, size_t& length) {
+  length = 0;
+  if (strcmp(hex, "-") == 0) return true;
+  const size_t digits = strlen(hex);
+  if (digits % 2 != 0 || digits / 2 > capacity) return false;
+  for (size_t index = 0; index < digits; index += 2) {
+    char pair[3] = {hex[index], hex[index + 1], '\0'};
+    if (!isxdigit(static_cast<unsigned char>(pair[0])) || !isxdigit(static_cast<unsigned char>(pair[1]))) {
+      return false;
+    }
+    bytes[length++] = static_cast<uint8_t>(strtoul(pair, nullptr, 16));
+  }
+  return true;
+}
+
+void encodeHex(const uint8_t* bytes, size_t length, char* hex) {
+  if (length == 0) {
+    strcpy(hex, "-");
+    return;
+  }
+  for (size_t index = 0; index < length; ++index) sprintf(hex + index * 2, "%02X", bytes[index]);
+}
+
+void discardDraft() {
+  draft.close();
+  if (draftSlot == 0) {
+    if (animationReady) animationStorage.remove(kAnimationTemp);
+  } else if (presetReady) {
+    char path[16];
+    presetPath(path, draftSlot, "tmp");
+    presetStorage.remove(path);
+  }
+  draftSlot = 0;
+}
+
+const char* draftVersion() { return draftSlot == 0 ? "LED64/2" : "LED64/4"; }
+
+void beginReception(Reception kind, uint32_t crc, Source source) {
+  expectedCRC = crc;
+  received = 0;
+  receiving = kind;
+  receivingSource = source;
+  receptionStarted = millis();
 }
 
 void stopLive() {
@@ -243,18 +482,18 @@ void stopLive() {
   restoreSavedDisplay();
 }
 
-void handleLiveCommand() {
+void handleLiveCommand(Source source) {
   if (strcmp(command, "LED64/3 PING") == 0) {
-    Serial.println(panelReady ? "LED64/3 READY 64 64 STREAM" : "LED64/3 ERROR PANEL");
+    reply(panelReady ? "LED64/3 READY 64 64 STREAM" : "LED64/3 ERROR PANEL");
     return;
   }
   if (strcmp(command, "LED64/3 STOP") == 0) {
     stopLive();
-    Serial.println("LED64/3 STOPPED");
+    reply("LED64/3 STOPPED");
     return;
   }
   if (!panelReady) {
-    Serial.println("LED64/3 ERROR PANEL");
+    reply("LED64/3 ERROR PANEL");
     return;
   }
 
@@ -268,49 +507,104 @@ void handleLiveCommand() {
     matrix->setBrightness8(requestedBrightness);
     liveSwap = requestedSwap;
     liveActive = true;
+    liveSource = source;
     liveActivity = millis();
-    Serial.println("LED64/3 OPEN");
+    reply("LED64/3 OPEN");
   } else if (liveActive && sscanf(command, "LED64/3 FRAME %u %8lx %c", &size, &crc, &extra) == 2 &&
              size > 0 && size <= kLiveFrameBytes && size % 2 == 0) {
     livePacketBytes = size;
     liveActivity = millis();
-    beginReception(Reception::live, static_cast<uint32_t>(crc));
+    beginReception(Reception::live, static_cast<uint32_t>(crc), source);
   } else {
-    Serial.println("LED64/3 ERROR COMMAND");
+    reply("LED64/3 ERROR COMMAND");
   }
+}
+
+// Handles FRAME and COMMIT for an open animation draft (normal display or preset).
+bool handleDraftCommand(const char* version) {
+  unsigned int duration;
+  unsigned long crc;
+  char extra;
+  char frameFormat[32];
+  snprintf(frameFormat, sizeof(frameFormat), "%s FRAME %%u %%8lx %%c", version);
+  char commitCommand[24];
+  snprintf(commitCommand, sizeof(commitCommand), "%s COMMIT", version);
+  const bool ownsDraft = draft && strcmp(draftVersion(), version) == 0;
+  if (ownsDraft && writtenFrames < draftFrames &&
+      sscanf(command, frameFormat, &duration, &crc, &extra) == 2 &&
+      duration >= kMinFrameMilliseconds && duration <= kMaxFrameMilliseconds) {
+    frameDuration = duration;
+    draftActivity = millis();
+    beginReception(Reception::animation, static_cast<uint32_t>(crc), replySource);
+    return true;
+  }
+  if (!ownsDraft || strcmp(command, commitCommand) != 0 || writtenFrames != draftFrames) return false;
+
+  draft.close();
+  if (draftSlot == 0) {
+    playing.close();
+    if (!animationStorage.rename(kAnimationTemp, kAnimationPath)) {
+      discardDraft();
+      restoreSavedDisplay();
+      reply(panelReady ? "LED64/2 ERROR STORAGE" : "LED64/2 ERROR PANEL");
+    } else if (playSavedAnimation()) {
+      rememberView(kNormalView);
+      reply("LED64/2 OK %u", playingFrames);
+    } else {
+      reply(panelReady ? "LED64/2 ERROR STORAGE" : "LED64/2 ERROR PANEL");
+    }
+    return true;
+  }
+
+  const int slot = draftSlot;
+  const unsigned int frames = draftFrames;
+  char temporary[16];
+  char path[16];
+  presetPath(temporary, slot, "tmp");
+  presetPath(path, slot, "bin");
+  if (activeView == slot) playing.close();
+  if (!writePresetName(slot, draftName, draftNameLength) || !presetStorage.rename(temporary, path)) {
+    discardDraft();
+    if (activeView == slot) restoreSavedDisplay();
+    reply("LED64/4 ERROR STORAGE");
+    return true;
+  }
+  draftSlot = 0;
+  if (activeView == slot) restoreSavedDisplay();
+  reply("LED64/4 OK %d %u", slot, frames);
+  return true;
 }
 
 void handleAnimationCommand() {
   if (strcmp(command, "LED64/2 PING") == 0) {
-    if (!panelReady) Serial.println("LED64/2 ERROR PANEL");
-    else if (!animationReady) Serial.println("LED64/2 ERROR STORAGE");
-    else if (playing) Serial.printf("LED64/2 READY 64 64 PLAYING %u\n", playingFrames);
-    else Serial.println("LED64/2 READY 64 64 STILL");
+    if (!panelReady) reply("LED64/2 ERROR PANEL");
+    else if (!animationReady) reply("LED64/2 ERROR STORAGE");
+    else if (playing) reply("LED64/2 READY 64 64 PLAYING %u", playingFrames);
+    else reply("LED64/2 READY 64 64 STILL");
     return;
   }
   if (!panelReady) {
-    Serial.println("LED64/2 ERROR PANEL");
+    reply("LED64/2 ERROR PANEL");
     return;
   }
   if (!animationReady) {
-    Serial.println("LED64/2 ERROR STORAGE");
+    reply("LED64/2 ERROR STORAGE");
     return;
   }
   if (strcmp(command, "LED64/2 TIMING") == 0) {
-    Serial.printf("LED64/2 TIMING %u %u\n", kMinFrameMilliseconds, kMaxFrameMilliseconds);
+    reply("LED64/2 TIMING %u %u", kMinFrameMilliseconds, kMaxFrameMilliseconds);
     return;
   }
   if (strcmp(command, "LED64/2 PERIOD") == 0) {
     if (playing && lastCycleUs > 0) {
-      Serial.printf("LED64/2 PERIOD %u %lld\n", lastCycleRequestedMs, static_cast<long long>(lastCycleUs));
+      reply("LED64/2 PERIOD %u %lld", lastCycleRequestedMs, static_cast<long long>(lastCycleUs));
     } else {
-      Serial.println("LED64/2 PERIOD WAIT");
+      reply("LED64/2 PERIOD WAIT");
     }
     return;
   }
 
-  unsigned int count, requestedBrightness, requestedSwap, duration;
-  unsigned long crc;
+  unsigned int count, requestedBrightness, requestedSwap;
   char extra;
   if (sscanf(command, "LED64/2 BEGIN %u %u %u %c", &count, &requestedBrightness, &requestedSwap, &extra) == 3 &&
       count >= 2 && count <= kMaxFrames && requestedBrightness >= 8 && requestedBrightness <= 128 &&
@@ -322,43 +616,151 @@ void handleAnimationCommand() {
                               static_cast<uint8_t>(requestedSwap), 0};
     if (!draft || draft.write(header, sizeof(header)) != sizeof(header)) {
       discardDraft();
-      Serial.println("LED64/2 ERROR STORAGE");
+      reply("LED64/2 ERROR STORAGE");
       return;
     }
+    draftSource = replySource;
     draftFrames = count;
     writtenFrames = 0;
     draftActivity = millis();
-    Serial.println("LED64/2 OPEN");
-  } else if (draft && writtenFrames < draftFrames &&
-             sscanf(command, "LED64/2 FRAME %u %8lx %c", &duration, &crc, &extra) == 2 &&
-             duration >= kMinFrameMilliseconds && duration <= kMaxFrameMilliseconds) {
-    frameDuration = duration;
-    draftActivity = millis();
-    beginReception(Reception::animation, static_cast<uint32_t>(crc));
-  } else if (strcmp(command, "LED64/2 COMMIT") == 0 && draft && writtenFrames == draftFrames) {
-    draft.close();
-    playing.close();
-    if (!animationStorage.rename(kAnimationTemp, kAnimationPath)) {
-      discardDraft();
-      playSavedAnimation();
-      Serial.println(panelReady ? "LED64/2 ERROR STORAGE" : "LED64/2 ERROR PANEL");
-    } else if (playSavedAnimation()) {
-      Serial.printf("LED64/2 OK %u\n", playingFrames);
-    } else {
-      Serial.println(panelReady ? "LED64/2 ERROR STORAGE" : "LED64/2 ERROR PANEL");
-    }
-  } else {
-    Serial.println("LED64/2 ERROR COMMAND");
+    reply("LED64/2 OPEN");
+  } else if (!handleDraftCommand("LED64/2")) {
+    reply("LED64/2 ERROR COMMAND");
   }
 }
 
-void handleCommand() {
-  if (strncmp(command, "LED64/3 ", 8) == 0) {
-    handleLiveCommand();
+void handlePresetCommand() {
+  if (strcmp(command, "LED64/4 PING") == 0) {
+    if (!panelReady) reply("LED64/4 ERROR PANEL");
+    else if (!presetReady) reply("LED64/4 ERROR STORAGE");
+    else reply("LED64/4 READY 64 64 %d %d", kPresetCount, activeView);
     return;
   }
-  if (liveActive && strcmp(command, "LED64/1 PING") != 0 && strcmp(command, "LED64/2 PING") != 0) {
-    Serial.println("LED64/3 ERROR LIVE");
+  if (!panelReady) {
+    reply("LED64/4 ERROR PANEL");
+    return;
+  }
+  if (!presetReady) {
+    reply("LED64/4 ERROR STORAGE");
+    return;
+  }
+
+  int slot = 0;
+  unsigned long crc = 0;
+  unsigned int count, requestedBrightness, requestedSwap;
+  char name[kMaxNameBytes * 2 + 8];
+  char extra;
+  if (strcmp(command, "LED64/4 LIST") == 0) {
+    int filled = 0;
+    for (int index = 1; index <= kPresetCount; ++index) {
+      bool animated = false;
+      unsigned int frames = 0;
+      if (!presetExists(index) || !describePreset(index, animated, frames)) continue;
+      uint8_t bytes[kMaxNameBytes];
+      encodeHex(bytes, readPresetName(index, bytes), name);
+      reply("LED64/4 SLOT %d %s %u %s", index, animated ? "ANIM" : "STILL", frames, name);
+      ++filled;
+    }
+    reply("LED64/4 END %d", filled);
+  } else if (sscanf(command, "LED64/4 SHOW %d %c", &slot, &extra) == 1) {
+    if (slot != kNormalView && !validSlot(slot)) reply("LED64/4 ERROR SLOT");
+    else if (slot != kNormalView && !presetExists(slot)) reply("LED64/4 ERROR EMPTY");
+    else if (showView(slot)) reply("LED64/4 SHOWING %d", slot);
+    else reply("LED64/4 ERROR STORAGE");
+  } else if (strcmp(command, "LED64/4 NEXT") == 0 || strcmp(command, "LED64/4 PREV") == 0) {
+    slot = stepPreset(strcmp(command, "LED64/4 NEXT") == 0 ? 1 : -1);
+    if (slot == 0) reply("LED64/4 ERROR EMPTY");
+    else if (showView(slot)) reply("LED64/4 SHOWING %d", slot);
+    else reply("LED64/4 ERROR STORAGE");
+  } else if (sscanf(command, "LED64/4 DELETE %d %c", &slot, &extra) == 1) {
+    if (!validSlot(slot)) {
+      reply("LED64/4 ERROR SLOT");
+      return;
+    }
+    char path[16];
+    if (activeView == slot) playing.close();
+    presetPath(path, slot, "bin");
+    if (presetStorage.exists(path)) presetStorage.remove(path);
+    writePresetName(slot, nullptr, 0);
+    if (activeView == slot) showView(kNormalView);
+    reply("LED64/4 DELETED %d", slot);
+  } else if (sscanf(command, "LED64/4 NAME %d %100s %c", &slot, name, &extra) == 2) {
+    uint8_t bytes[kMaxNameBytes];
+    size_t length = 0;
+    if (!validSlot(slot)) reply("LED64/4 ERROR SLOT");
+    else if (!presetExists(slot)) reply("LED64/4 ERROR EMPTY");
+    else if (!decodeHex(name, bytes, sizeof(bytes), length)) reply("LED64/4 ERROR COMMAND");
+    else if (!writePresetName(slot, bytes, length)) reply("LED64/4 ERROR STORAGE");
+    else reply("LED64/4 NAMED %d", slot);
+  } else if (sscanf(command, "LED64/4 STILL %d %8lx %u %u %100s %c", &slot, &crc, &requestedBrightness,
+                    &requestedSwap, name, &extra) == 5) {
+    if (!validSlot(slot)) {
+      reply("LED64/4 ERROR SLOT");
+      return;
+    }
+    discardDraft();
+    if (requestedBrightness < 8 || requestedBrightness > 128 || requestedSwap > 1 ||
+        !decodeHex(name, draftName, sizeof(draftName), draftNameLength)) {
+      reply("LED64/4 ERROR COMMAND");
+      return;
+    }
+    pendingSlot = slot;
+    pendingBrightness = requestedBrightness;
+    pendingSwap = requestedSwap;
+    beginReception(Reception::presetStill, static_cast<uint32_t>(crc), replySource);
+  } else if (sscanf(command, "LED64/4 BEGIN %d %u %u %u %100s %c", &slot, &count, &requestedBrightness,
+                    &requestedSwap, name, &extra) == 5) {
+    if (!validSlot(slot)) {
+      reply("LED64/4 ERROR SLOT");
+      return;
+    }
+    discardDraft();
+    if (count < 2 || count > kMaxFrames || requestedBrightness < 8 || requestedBrightness > 128 ||
+        requestedSwap > 1 || !decodeHex(name, draftName, sizeof(draftName), draftNameLength)) {
+      reply("LED64/4 ERROR COMMAND");
+      return;
+    }
+    char temporary[16];
+    presetPath(temporary, slot, "tmp");
+    draftSlot = slot;
+    draft = presetStorage.open(temporary, FILE_WRITE);
+    const uint8_t header[] = {'L', 'E', 'D', '2', static_cast<uint8_t>(count),
+                              static_cast<uint8_t>(requestedBrightness),
+                              static_cast<uint8_t>(requestedSwap), 0};
+    if (!draft || draft.write(header, sizeof(header)) != sizeof(header)) {
+      discardDraft();
+      reply("LED64/4 ERROR STORAGE");
+      return;
+    }
+    draftSource = replySource;
+    draftFrames = count;
+    writtenFrames = 0;
+    draftActivity = millis();
+    reply("LED64/4 OPEN");
+  } else if (!handleDraftCommand("LED64/4")) {
+    reply("LED64/4 ERROR COMMAND");
+  }
+}
+
+void handleCommand(Source source) {
+  replySource = source;
+  if (strncmp(command, "LED64/", 6) != 0) return;
+  const size_t length = strlen(command);
+  const bool ping = length >= 5 && strcmp(command + length - 5, " PING") == 0;
+  if (!ping && busyFor(source)) {
+    reply("%.7s ERROR BUSY", command);
+    return;
+  }
+  if (strncmp(command, "LED64/3 ", 8) == 0) {
+    handleLiveCommand(source);
+    return;
+  }
+  if (liveActive && !ping) {
+    reply("LED64/3 ERROR LIVE");
+    return;
+  }
+  if (strncmp(command, "LED64/4 ", 8) == 0) {
+    handlePresetCommand();
     return;
   }
   if (strncmp(command, "LED64/2 ", 8) == 0) {
@@ -366,12 +768,12 @@ void handleCommand() {
     return;
   }
   if (strcmp(command, "LED64/1 PING") == 0) {
-    if (!panelReady) Serial.println("LED64/1 ERROR PANEL");
-    else if (!storageReady) Serial.println("LED64/1 ERROR STORAGE");
+    if (!panelReady) reply("LED64/1 ERROR PANEL");
+    else if (!storageReady) reply("LED64/1 ERROR STORAGE");
     else if (hasFrame) {
-      Serial.printf("LED64/1 READY 64 64 %08lX\n", static_cast<unsigned long>(activeCRC));
+      reply("LED64/1 READY 64 64 %08lX", static_cast<unsigned long>(activeCRC));
     } else {
-      Serial.println("LED64/1 READY 64 64 EMPTY");
+      reply("LED64/1 READY 64 64 EMPTY");
     }
     return;
   }
@@ -383,77 +785,106 @@ void handleCommand() {
   if (!panelReady || !storageReady ||
       sscanf(command, "LED64/1 FRAME %8lx %u %u %c", &crc, &requestedBrightness, &requestedSwap, &extra) != 3 ||
       requestedBrightness < 8 || requestedBrightness > 128 || requestedSwap > 1) {
-    Serial.println("LED64/1 ERROR COMMAND");
+    reply("LED64/1 ERROR COMMAND");
     return;
   }
   brightness = requestedBrightness;
   swapGreenBlue = requestedSwap;
   discardDraft();
-  beginReception(Reception::still, static_cast<uint32_t>(crc));
+  beginReception(Reception::still, static_cast<uint32_t>(crc), source);
 }
 
 void finishFrame() {
   receiving = Reception::none;
   if (checksum(frame, sizeof(frame)) != expectedCRC) {
-    Serial.println("LED64/1 ERROR CHECKSUM");
+    reply("LED64/1 ERROR CHECKSUM");
   } else if (!saveFrame()) {
-    Serial.println("LED64/1 ERROR STORAGE");
+    reply("LED64/1 ERROR STORAGE");
   } else {
     playing.close();
     if (animationReady && animationStorage.exists(kAnimationPath) &&
         !animationStorage.remove(kAnimationPath)) {
-      playSavedAnimation();
-      Serial.println("LED64/1 ERROR STORAGE");
+      restoreSavedDisplay();
+      reply("LED64/1 ERROR STORAGE");
       return;
     }
     hasFrame = true;
     activeCRC = expectedCRC;
-    if (showFrame()) Serial.printf("LED64/1 OK %08lX\n", static_cast<unsigned long>(expectedCRC));
-    else Serial.println("LED64/1 ERROR PANEL");
+    rememberView(kNormalView);
+    if (showFrame(brightness, swapGreenBlue)) {
+      reply("LED64/1 OK %08lX", static_cast<unsigned long>(expectedCRC));
+    } else {
+      reply("LED64/1 ERROR PANEL");
+    }
   }
+}
+
+void finishPresetStill() {
+  receiving = Reception::none;
+  const int slot = pendingSlot;
+  char temporary[16];
+  char path[16];
+  presetPath(temporary, slot, "tmp");
+  presetPath(path, slot, "bin");
+  if (checksum(frame, sizeof(frame)) != expectedCRC) {
+    reply("LED64/4 ERROR CHECKSUM");
+    return;
+  }
+  if (activeView == slot) playing.close();
+  if (!writePresetName(slot, draftName, draftNameLength) ||
+      !writeStill(presetStorage, temporary, path, pendingBrightness, pendingSwap, expectedCRC)) {
+    if (activeView == slot) restoreSavedDisplay();
+    reply("LED64/4 ERROR STORAGE");
+    return;
+  }
+  if (activeView == slot) restoreSavedDisplay();
+  reply("LED64/4 OK %d %08lX", slot, static_cast<unsigned long>(expectedCRC));
 }
 
 void finishAnimationFrame() {
   receiving = Reception::none;
+  const char* version = draftVersion();
   if (checksum(frame, kAnimationFrameBytes) != expectedCRC) {
     discardDraft();
-    Serial.println("LED64/2 ERROR CHECKSUM");
+    reply("%s ERROR CHECKSUM", version);
     return;
   }
   const uint8_t duration[] = {static_cast<uint8_t>(frameDuration), static_cast<uint8_t>(frameDuration >> 8)};
   if (draft.write(duration, sizeof(duration)) != sizeof(duration) ||
       draft.write(frame, kAnimationFrameBytes) != kAnimationFrameBytes) {
     discardDraft();
-    Serial.println("LED64/2 ERROR STORAGE");
+    reply("%s ERROR STORAGE", version);
     return;
   }
   draftActivity = millis();
-  Serial.printf("LED64/2 STORED %u\n", ++writtenFrames);
+  reply("%s STORED %u", version, ++writtenFrames);
 }
 
 void finishLiveFrame() {
   receiving = Reception::none;
   if (checksum(frame, livePacketBytes) != expectedCRC) {
-    Serial.println("LED64/3 ERROR CHECKSUM");
+    reply("LED64/3 ERROR CHECKSUM");
     return;
   }
   const uint8_t* pixels = frame;
   if (livePacketBytes != kLiveFrameBytes) {
+    // Run-length packets are shorter than a frame, so decode them into the unused tail of the buffer.
+    uint8_t* decodedPixels = frame + sizeof(frame) - kLiveFrameBytes;
     size_t decoded = 0;
     for (size_t index = 0; index < livePacketBytes; index += 2) {
       const size_t count = frame[index];
       if (count == 0 || decoded + count > kLiveFrameBytes) {
-        Serial.println("LED64/3 ERROR FRAME");
+        reply("LED64/3 ERROR FRAME");
         return;
       }
-      memset(playbackPixels + decoded, frame[index + 1], count);
+      memset(decodedPixels + decoded, frame[index + 1], count);
       decoded += count;
     }
     if (decoded != kLiveFrameBytes) {
-      Serial.println("LED64/3 ERROR FRAME");
+      reply("LED64/3 ERROR FRAME");
       return;
     }
-    pixels = playbackPixels;
+    pixels = decodedPixels;
   }
   for (int y = 0; y < kHeight; ++y) {
     for (int x = 0; x < kWidth; ++x) {
@@ -466,17 +897,109 @@ void finishLiveFrame() {
   }
   if (!presentPanelBuffer()) {
     stopLive();
-    Serial.println("LED64/3 ERROR PANEL");
+    reply("LED64/3 ERROR PANEL");
     return;
   }
   liveActivity = millis();
-  Serial.printf("LED64/3 SHOWN %08lX\n", static_cast<unsigned long>(expectedCRC));
+  reply("LED64/3 SHOWN %08lX", static_cast<unsigned long>(expectedCRC));
+}
+
+void receiveByte(Source source, Input& input, uint8_t byte) {
+  if (receiving != Reception::none && receivingSource == source) {
+    frame[received++] = byte;
+    replySource = source;
+    if (receiving == Reception::still && received == sizeof(frame)) finishFrame();
+    else if (receiving == Reception::presetStill && received == sizeof(frame)) finishPresetStill();
+    else if (receiving == Reception::animation && received == kAnimationFrameBytes) finishAnimationFrame();
+    else if (receiving == Reception::live && received == livePacketBytes) finishLiveFrame();
+  } else if (byte == '\n') {
+    if (!input.discard) {
+      input.command[input.length] = '\0';
+      command = input.command;
+      handleCommand(source);
+    }
+    input.length = 0;
+    input.discard = false;
+  } else if (byte != '\r' && !input.discard) {
+    if (input.length < sizeof(input.command) - 1) input.command[input.length++] = byte;
+    else input.discard = true;
+  }
+}
+
+void pollButtons() {
+  for (Button& button : buttons) {
+    const bool down = digitalRead(button.pin) == LOW;
+    if (down != button.reading) {
+      button.reading = down;
+      button.changedAt = millis();
+    } else if (down != button.stable && millis() - button.changedAt >= kDebounceMs) {
+      button.stable = down;
+      if (!down || receiving != Reception::none || liveActive || !panelReady) continue;
+      const int slot = stepPreset(button.direction);
+      if (slot != 0) showView(slot);
+    }
+  }
+}
+
+class ServerEvents : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer*, NimBLEConnInfo& connection) override {
+    bleConnection = connection.getConnHandle();
+    bleConnected = true;
+  }
+
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+    bleConnected = false;
+    bleDisconnected = true;
+  }
+};
+
+class ReceiveEvents : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo&) override {
+    const NimBLEAttValue& value = characteristic->getValue();
+    // Waiting here holds back the Bluetooth stack, which in turn slows the sender down.
+    if (value.length() > 0) xStreamBufferSend(bleReceived, value.data(), value.length(), kBleWriteWait);
+  }
+};
+
+void startBluetooth() {
+  bleReceived = xStreamBufferCreate(kBleBufferBytes, 1);
+  if (bleReceived == nullptr) return;
+  const uint64_t chip = ESP.getEfuseMac();
+  char name[16];
+  snprintf(name, sizeof(name), "LED64-%02X%02X", static_cast<unsigned int>((chip >> 32) & 0xFF),
+           static_cast<unsigned int>((chip >> 40) & 0xFF));
+  NimBLEDevice::init(name);
+  NimBLEDevice::setMTU(517);
+  bleServer = NimBLEDevice::createServer();
+  bleServer->setCallbacks(new ServerEvents());
+  bleServer->advertiseOnDisconnect(true);
+  NimBLEService* service = bleServer->createService(kServiceUUID);
+  bleTransmit = service->createCharacteristic(kTransmitUUID, NIMBLE_PROPERTY::NOTIFY);
+  NimBLECharacteristic* receive =
+      service->createCharacteristic(kReceiveUUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  receive->setCallbacks(new ReceiveEvents());
+  NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+  advertising->setName(name);
+  advertising->addServiceUUID(kServiceUUID);
+  advertising->enableScanResponse(true);
+  advertising->start();
+}
+
+void loadSettings() {
+  settingsReady = settings.begin("led64", false);
+  if (!settingsReady) return;
+  activeView = settings.getUChar("view", kNormalView);
+  if (activeView != kNormalView && !validSlot(activeView)) activeView = kNormalView;
 }
 }
 
 void setup() {
-  Serial.setRxBufferSize(4096);
+  // Only BLE is used, so give the Classic Bluetooth controller memory back to the heap.
+  esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+  Serial.setRxBufferSize(2048);
   Serial.begin(115200);
+  pinMode(kNextButtonPin, INPUT);
+  pinMode(kPreviousButtonPin, INPUT_PULLUP);
 
   // MicroFan ESP32-LEDPRO HUB75E pinout for a 64 × 64, 1/32-scan panel.
   HUB75_I2S_CFG config(kWidth, kHeight, 1);
@@ -486,47 +1009,57 @@ void setup() {
   matrix = new MatrixPanel_I2S_DMA(config);
   panelReady = matrix->begin() && waitForPanelScan(0);
 
-  // This dedicated partition holds the frame across power cycles.
+  // These dedicated partitions hold the displays across power cycles.
   storageReady = LittleFS.begin(true, "/littlefs", 4, "led64");
   animationReady = animationStorage.begin(true, "/animation", 4, "ledanim");
+  presetReady = presetStorage.begin(true, "/presets", 4, "presets");
+  loadSettings();
+  hasFrame = storageReady && readFrame();
   if (panelReady) restoreSavedDisplay();
+  startBluetooth();
 }
 
 void loop() {
-  if (receiving != Reception::none && millis() - receptionStarted > 3000) {
+  const unsigned long receptionLimit = receivingSource == Source::ble ? 20000 : 3000;
+  if (receiving != Reception::none && millis() - receptionStarted > receptionLimit) {
+    replySource = receivingSource;
     if (receiving == Reception::animation) {
+      const char* version = draftVersion();
       discardDraft();
-      Serial.println("LED64/2 ERROR TIMEOUT");
+      reply("%s ERROR TIMEOUT", version);
     } else if (receiving == Reception::live) {
       stopLive();
-      Serial.println("LED64/3 ERROR TIMEOUT");
+      reply("LED64/3 ERROR TIMEOUT");
+    } else if (receiving == Reception::presetStill) {
+      reply("LED64/4 ERROR TIMEOUT");
     } else {
-      Serial.println("LED64/1 ERROR TIMEOUT");
+      reply("LED64/1 ERROR TIMEOUT");
     }
     receiving = Reception::none;
   }
   if (liveActive && millis() - liveActivity > 3500) stopLive();
-  if (draft && millis() - draftActivity > 10000) discardDraft();
+  const unsigned long draftLimit = draftSource == Source::ble ? 30000 : 10000;
+  if (draft && millis() - draftActivity > draftLimit) discardDraft();
 
-  while (Serial.available() > 0) {
-    const uint8_t byte = Serial.read();
-    if (receiving != Reception::none) {
-      frame[received++] = byte;
-      if (receiving == Reception::still && received == sizeof(frame)) finishFrame();
-      if (receiving == Reception::animation && received == kAnimationFrameBytes) finishAnimationFrame();
-      if (receiving == Reception::live && received == livePacketBytes) finishLiveFrame();
-    } else if (byte == '\n') {
-      if (!discardLine) {
-        command[commandLength] = '\0';
-        handleCommand();
-      }
-      commandLength = 0;
-      discardLine = false;
-    } else if (byte != '\r' && !discardLine) {
-      if (commandLength < sizeof(command) - 1) command[commandLength++] = byte;
-      else discardLine = true;
+  while (Serial.available() > 0) receiveByte(Source::usb, usbInput, Serial.read());
+  if (bleReceived != nullptr) {
+    uint8_t bytes[256];
+    size_t count;
+    while ((count = xStreamBufferReceive(bleReceived, bytes, sizeof(bytes), 0)) > 0) {
+      for (size_t index = 0; index < count; ++index) receiveByte(Source::ble, bleInput, bytes[index]);
     }
   }
+  if (bleDisconnected) {
+    // Drop a half-received command or transfer from the lost connection.
+    bleDisconnected = false;
+    bleInput.length = 0;
+    bleInput.discard = false;
+    if (receiving != Reception::none && receivingSource == Source::ble) receiving = Reception::none;
+    if (draft && draftSource == Source::ble) discardDraft();
+    if (liveActive && liveSource == Source::ble) stopLive();
+    if (bleReceived != nullptr) xStreamBufferReset(bleReceived);
+  }
+  pollButtons();
   if (playing && preparedFrameMilliseconds == 0 && !prepareNextFrame()) playing.close();
   if (playing && esp_timer_get_time() >= nextFrameTimeUs && !showPreparedFrame(nextFrameTimeUs)) playing.close();
   delay(1);

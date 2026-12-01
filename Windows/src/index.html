@@ -15,7 +15,13 @@
       <button id="open">開く</button>
       <button id="save">保存</button>
       <button id="export">PNGを書き出す</button>
-      <button id="mirror">画面ミラーリング</button>
+      <button id="mirror" title="画面ミラーリングはUSB接続で行います">画面ミラーリング</button>
+      <label class="field" title="掲示板への書き込みに使う接続">接続
+        <select id="transport">
+          <option value="usb">USB</option>
+          <option value="bluetooth">Bluetooth</option>
+        </select>
+      </label>
       <button id="send" class="primary">掲示板に書き込む</button>
     </div>
   </header>
@@ -99,6 +105,7 @@
         <button data-preset="2" title="掲示板に表示 (Ctrl+2)" aria-keyshortcuts="Control+2">実験中</button>
         <button data-preset="3" title="掲示板に表示 (Ctrl+3)" aria-keyshortcuts="Control+3">完了</button>
         <button id="register-preset">今の表示を登録…</button>
+        <button id="board-presets">基板のプリセット…</button>
       </div>
       <div class="viewport">
         <div id="panel" class="panel">
@@ -129,8 +136,8 @@
   <input hidden type="file" id="image-file" accept="image/*">
   <input hidden type="file" id="movie-file" accept=".gif,.mp4,.mov,.webm,video/*,image/gif">
   <dialog id="usb-dialog">
-    <h2>ESP32-LEDPROに書き込む</h2>
-    <label>USBポート <select id="ports"></select></label>
+    <h2 id="usb-title">ESP32-LEDPROに書き込む</h2>
+    <label><span id="device-label">USBポート</span> <select id="ports"></select></label>
     <label class="field">明るさ <input id="brightness" type="range" min="8" max="128" value="64"> <output id="brightness-value">25%</output></label>
     <label>パネルの色順
       <select id="color-order">
@@ -144,6 +151,7 @@
     </label>
     <p class="dialog-hint">見本は補正なしで書き込みます。掲示板に見えた色を左から順に選び、作品を書き込んでください。</p>
     <div class="dialog-actions">
+      <button id="scan-bluetooth" hidden>別の機器を探す</button>
       <button id="cancel-usb">キャンセル</button>
       <button id="test-colors">RGB見本を書き込む</button>
       <button id="confirm-usb" class="primary">書き込む</button>
@@ -181,6 +189,40 @@
       <div class="dialog-actions">
         <button type="button" id="cancel-preset">キャンセル</button>
         <button id="save-preset" class="primary">登録</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="board-dialog" aria-labelledby="board-title">
+    <h2 id="board-title">基板のプリセット</h2>
+    <div class="board-tools">
+      <label class="field">接続
+        <select id="board-transport">
+          <option value="usb">USB</option>
+          <option value="bluetooth">Bluetooth</option>
+        </select>
+      </label>
+      <button id="board-load">基板から読み込む</button>
+      <button id="board-normal">通常の表示に戻す</button>
+    </div>
+    <p id="board-active" class="dialog-hint">「基板から読み込む」で、基板に登録したプリセットを確認できます。</p>
+    <table id="board-slots">
+      <thead><tr><th>番号</th><th>名前</th><th>内容</th><th><span class="hidden-label">操作</span></th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p id="board-status" role="status"></p>
+    <div class="dialog-actions">
+      <button id="board-stop">停止</button>
+      <button id="board-close">閉じる</button>
+    </div>
+  </dialog>
+  <dialog id="ask-dialog">
+    <form id="ask-form">
+      <h2 id="ask-title"></h2>
+      <p id="ask-message" class="dialog-hint"></p>
+      <label id="ask-field">名前 <input id="ask-value" type="text" autocomplete="off"></label>
+      <div class="dialog-actions">
+        <button type="button" id="cancel-ask">キャンセル</button>
+        <button id="confirm-ask" class="primary">OK</button>
       </div>
     </form>
   </dialog>

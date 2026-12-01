@@ -4,7 +4,11 @@ import {
 } from './model.mjs';
 import { loadImage, loadMedia, paintGrid, readMirroredFrame, renderFace, scrollingText, textGrid } from './media.mjs';
 import { readPresets, savePreset } from './presets.mjs';
-import { mirrorPanel, writePanel } from './serial.mjs';
+import { disconnectBoard, isConnected, requestBoard, withBluetooth } from './bluetooth.mjs';
+import {
+  deletePreset, fitName, listPresets, mirrorPanel, presetNameBytes, presetSlots, renamePreset, sendFrames,
+  sendPreset, showPreset, withPort,
+} from './serial.mjs';
 
 const $ = id => document.getElementById(id);
 const history = [];
@@ -27,6 +31,13 @@ let playing = false;
 let playbackID = 0;
 let panelWrite;
 let usbRequest;
+let bluetoothRequest;
+let bluetoothSearch;
+let bluetoothDevice;
+let knownChoice;
+let dialogKind = 'usb';
+let connectPurpose;
+let transport = 'usb';
 let sendingColorTest = false;
 let mirrorControl;
 let captureRequest;
@@ -54,8 +65,10 @@ function centerStamp(target, stamp) {
 }
 
 function report(message, error = false) {
-  $('status').textContent = message;
-  $('status').classList.toggle('error', error);
+  for (const id of ['status', 'board-status']) {
+    $(id).textContent = message;
+    $(id).classList.toggle('error', error);
+  }
 }
 
 function remember(previous) {
@@ -142,6 +155,10 @@ function updateActions(width, height) {
   $('mirror').textContent = mirrorControl ? 'ミラーリングを停止' : '画面ミラーリング';
   for (const button of presetButtons) button.disabled = !presetsLoaded || !!panelWrite || !!mirrorControl;
   $('register-preset').disabled = !presetsLoaded || width !== 64 || height !== 64;
+  for (const id of ['transport', 'board-transport']) $(id).disabled = !!panelWrite || !!mirrorControl;
+  $('board-stop').disabled = !panelWrite || stopping || committing;
+  $('board-stop').textContent = stopping ? '停止中…' : '停止';
+  if ($('board-dialog').open) renderBoardPresets();
   $('preview').setAttribute('aria-pressed', playing);
   panel.classList.toggle('preview', playing);
 }
@@ -555,11 +572,26 @@ const savedOrder = localStorage.getItem('panel-color-order');
 if ([...colorOrder.options].some(option => option.value === savedOrder)) colorOrder.value = savedOrder;
 colorOrder.onchange = () => localStorage.setItem('panel-color-order', colorOrder.value);
 
+function setTransport(value) {
+  transport = value === 'bluetooth' ? 'bluetooth' : 'usb';
+  localStorage.setItem('board-transport', transport);
+  $('transport').value = transport;
+  $('board-transport').value = transport;
+}
+setTransport(localStorage.getItem('board-transport'));
+$('transport').onchange = () => setTransport($('transport').value);
+$('board-transport').onchange = () => setTransport($('board-transport').value);
+
 function updateUsbActions() {
   $('confirm-usb').disabled = !$('ports').value;
   $('test-colors').disabled = !$('ports').value;
-  $('confirm-usb').textContent = mirrorControl ? '共有する画面を選ぶ' : '書き込む';
-  $('test-colors').hidden = !!mirrorControl;
+  $('confirm-usb').textContent = mirrorControl ? '共有する画面を選ぶ'
+    : connectPurpose === 'connect' ? '接続する' : '書き込む';
+  $('usb-title').textContent = !mirrorControl && connectPurpose === 'connect'
+    ? 'ESP32-LEDPROに接続' : 'ESP32-LEDPROに書き込む';
+  $('test-colors').hidden = !!mirrorControl || connectPurpose !== 'write';
+  $('scan-bluetooth').hidden = dialogKind !== 'known';
+  $('device-label').textContent = dialogKind === 'usb' ? 'USBポート' : 'Bluetooth機器';
 }
 
 window.board.onPortChoices(({ request, ports }) => {
@@ -570,6 +602,7 @@ window.board.onPortChoices(({ request, ports }) => {
     choosePort();
     return;
   }
+  dialogKind = 'usb';
   select.replaceChildren();
   if (!ports.length) select.add(new Option('USBポート未接続', ''));
   if (ports.length > 1) select.add(new Option('ポートを選択', ''));
@@ -578,10 +611,34 @@ window.board.onPortChoices(({ request, ports }) => {
   updateUsbActions();
   if (!usbDialog.open) usbDialog.showModal();
 });
+window.board.onBluetoothChoices(({ request, devices }) => {
+  if (!bluetoothSearch || panelWrite?.controller.signal.aborted) {
+    window.board.chooseBluetooth(request, '');
+    return;
+  }
+  const select = $('ports');
+  const previous = select.value;
+  bluetoothRequest = request;
+  bluetoothSearch.seen ||= devices.length > 0;
+  dialogKind = 'bluetooth';
+  select.replaceChildren();
+  if (!devices.length) select.add(new Option('掲示板を探しています…', ''));
+  if (devices.length > 1) select.add(new Option('掲示板を選択', ''));
+  for (const device of devices) select.add(new Option(device.label, device.id));
+  if (devices.some(device => device.id === previous)) select.value = previous;
+  updateUsbActions();
+  if (!usbDialog.open) usbDialog.showModal();
+});
+// Answers whichever chooser is open: USB ports, Bluetooth devices or the remembered board.
 function choosePort(id = '') {
-  if (!usbRequest) return;
-  window.board.choosePort(usbRequest, id);
+  if (usbRequest) window.board.choosePort(usbRequest, id);
+  if (bluetoothRequest) window.board.chooseBluetooth(bluetoothRequest, id);
   usbRequest = undefined;
+  bluetoothRequest = undefined;
+  if (!id) bluetoothSearch?.cancel();
+  const answer = knownChoice;
+  knownChoice = undefined;
+  answer?.(id);
   if (usbDialog.open) usbDialog.close();
 }
 $('ports').onchange = updateUsbActions;
@@ -600,67 +657,343 @@ $('test-colors').onclick = () => {
   sendingColorTest = true;
   choosePort($('ports').value);
 };
+$('scan-bluetooth').onclick = () => {
+  const answer = knownChoice;
+  knownChoice = undefined;
+  answer?.('scan');
+};
 $('brightness').oninput = () => {
   $('brightness-value').textContent = `${Math.round(Number($('brightness').value) / 255 * 100)}%`;
 };
+function stopBoardOperation() {
+  if (!panelWrite || panelWrite.committing || panelWrite.controller.signal.aborted) return;
+  panelWrite.controller.abort();
+  report('書き込みを停止中…');
+  updateActions(current().grid.width, current().grid.height);
+  choosePort();
+}
 $('send').onclick = () => {
   if (!panelWrite) {
     sendDisplay(false);
     return;
   }
-  if (panelWrite.committing || panelWrite.controller.signal.aborted) return;
-  panelWrite.controller.abort();
-  report('書き込みを停止中…');
-  updateActions(current().grid.width, current().grid.height);
-  choosePort();
+  stopBoardOperation();
 };
 navigator.serial.addEventListener('disconnect', event => {
   if (lastPanelPort === event.target) lastPanelPort = undefined;
 });
 
-async function sendDisplay(reusePort) {
-  if (panelWrite || mirrorControl || current().grid.width !== 64 || current().grid.height !== 64) return;
-  const { frames } = state;
-  let port = reusePort ? lastPanelPort : undefined;
+// Shows the remembered Bluetooth board in the write dialog instead of scanning again,
+// because a connected board usually stops advertising.
+function askKnownDevice(device) {
+  dialogKind = 'known';
+  const label = device.name || 'Bluetooth機器';
+  $('ports').replaceChildren(new Option(isConnected(device) ? `${label}（接続中）` : label, 'known'));
+  updateUsbActions();
+  if (!usbDialog.open) usbDialog.showModal();
+  return new Promise(resolve => { knownChoice = resolve; });
+}
+
+async function findBluetoothBoard() {
+  const search = { seen: false, cancelled: false };
+  const stopped = new Promise((_, reject) => {
+    search.cancel = () => {
+      search.cancelled = true;
+      reject(new DOMException('The chooser was cancelled.', 'NotFoundError'));
+    };
+  });
+  stopped.catch(() => {});
+  bluetoothSearch = search;
+  // Start the request first so it still runs inside the click's user activation.
+  const request = requestBoard();
+  request.catch(() => {});
+  dialogKind = 'bluetooth';
+  $('ports').replaceChildren(new Option('掲示板を探しています…', ''));
+  updateUsbActions();
+  if (!usbDialog.open) usbDialog.showModal();
+  report('Bluetoothで掲示板を探しています…');
+  try {
+    return await Promise.race([request, stopped]);
+  } catch (error) {
+    if (error.name === 'NotFoundError' && !search.cancelled && !search.seen) {
+      throw new Error('Bluetoothの掲示板が見つかりませんでした。掲示板の電源と、PCのBluetoothがオンになっているか確認してください。');
+    }
+    if (error.name === 'SecurityError') {
+      throw new Error('Bluetoothで掲示板を探し始められませんでした。もう一度ボタンを押してください。');
+    }
+    throw error;
+  } finally {
+    if (bluetoothSearch === search) bluetoothSearch = undefined;
+    if (bluetoothRequest) window.board.chooseBluetooth(bluetoothRequest, '');
+    bluetoothRequest = undefined;
+    if (usbDialog.open && dialogKind === 'bluetooth') usbDialog.close();
+  }
+}
+
+function forgetBluetooth(device = bluetoothDevice) {
+  disconnectBoard(device);
+  if (bluetoothDevice === device) bluetoothDevice = undefined;
+}
+
+async function chooseTarget(kind, reuse) {
+  if (kind === 'usb') {
+    let port = reuse ? lastPanelPort : undefined;
+    port ??= await navigator.serial.requestPort();
+    return {
+      run: work => withPort(port, work),
+      keep() { lastPanelPort = port; },
+      drop() { if (lastPanelPort === port) lastPanelPort = undefined; },
+    };
+  }
+  let device = bluetoothDevice;
+  if (device && !reuse) {
+    const answer = await askKnownDevice(device);
+    if (answer === 'scan') {
+      forgetBluetooth(device);
+      device = undefined;
+    } else if (answer !== 'known') {
+      throw new DOMException('The chooser was cancelled.', 'NotFoundError');
+    }
+  }
+  device ??= await findBluetoothBoard();
+  bluetoothDevice = device;
+  return {
+    run: work => withBluetooth(device, work),
+    keep() {},
+    drop(error) {
+      // Board replies such as EMPTY or BUSY keep the connection; link failures choose again next time.
+      if (!String(error?.cause).startsWith('LED64/')) forgetBluetooth(device);
+    },
+  };
+}
+
+// Runs one exclusive board operation over the chosen transport.
+async function useBoard({ reuse, purpose, stopped = '書き込みを停止しました' }, work) {
+  if (panelWrite || mirrorControl) return;
   const operation = { controller: new AbortController(), committing: false };
   const { signal } = operation.controller;
   panelWrite = operation;
+  connectPurpose = purpose;
   const options = { signal, willCommit() {
     operation.committing = true;
     report('掲示板で保存を確定中…');
     updateActions(current().grid.width, current().grid.height);
   } };
   sendingColorTest = false;
-  updateActions(64, 64);
+  const kind = transport;
+  updateActions(current().grid.width, current().grid.height);
+  let target;
   try {
-    port ??= await navigator.serial.requestPort();
+    try {
+      target = await chooseTarget(kind, reuse);
+    } catch (error) {
+      if (!signal.aborted && error.name === 'NotFoundError') {
+        report(kind === 'usb' ? 'USBポートの選択をキャンセルしました' : 'Bluetooth機器の選択をキャンセルしました');
+        return;
+      }
+      throw error;
+    }
     signal.throwIfAborted();
+    await target.run(link => work(link, signal, options));
+    target.keep();
+  } catch (error) {
+    if (signal.aborted) {
+      report(stopped);
+    } else {
+      target?.drop(error);
+      report(error.message, true);
+    }
+  } finally {
+    panelWrite = undefined;
+    connectPurpose = undefined;
+    updateActions(current().grid.width, current().grid.height);
+  }
+}
+
+async function sendDisplay(reusePort) {
+  if (panelWrite || mirrorControl || current().grid.width !== 64 || current().grid.height !== 64) return;
+  const { frames } = state;
+  await useBoard({ reuse: reusePort, purpose: 'write' }, async (link, signal, options) => {
     report(`掲示板に書き込み中（${frames.length}フレーム）…`);
     if (sendingColorTest) {
-      await writePanel(port, [rgbTestFrame()], Number($('brightness').value), 'RGB', undefined, options);
+      await sendFrames(link, [rgbTestFrame()], Number($('brightness').value), 'RGB', undefined, options);
       report('RGB見本を書き込みました。掲示板の左からの色順を確認してください');
     } else {
-      await writePanel(port, frames, Number($('brightness').value), colorOrder.value,
+      await sendFrames(link, frames, Number($('brightness').value), colorOrder.value,
         (sent, total) => {
           if (!signal.aborted) report(`掲示板に書き込み中  ${sent} / ${total} フレーム`);
         }, options);
       report('掲示板に表示を保存しました');
     }
-    lastPanelPort = port;
-  } catch (error) {
-    if (signal.aborted) {
-      report('書き込みを停止しました');
-    } else if (error.name === 'NotFoundError') {
-      report('USBポートの選択をキャンセルしました');
-    } else {
-      if (port && lastPanelPort === port) lastPanelPort = undefined;
-      report(error.message, true);
-    }
-  } finally {
-    panelWrite = undefined;
-    updateActions(current().grid.width, current().grid.height);
-  }
+  });
 }
+
+const boardDialog = $('board-dialog');
+let boardPresets;
+
+function presetLabel(slot) {
+  const name = boardPresets?.slots[slot - 1]?.name;
+  return name ? `プリセット${slot}「${name}」` : `プリセット${slot}`;
+}
+
+function renderBoardPresets() {
+  const busy = !!panelWrite || !!mirrorControl;
+  const { width, height } = current().grid;
+  $('board-load').disabled = busy;
+  $('board-normal').disabled = busy;
+  const count = boardPresets?.slots.length ?? presetSlots;
+  const cell = text => {
+    const item = document.createElement('td');
+    item.textContent = text;
+    return item;
+  };
+  const button = (label, disabled, action) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.textContent = label;
+    item.disabled = disabled;
+    item.onclick = action;
+    return item;
+  };
+  const rows = [];
+  for (let slot = 1; slot <= count; slot++) {
+    const preset = boardPresets?.slots[slot - 1];
+    const row = document.createElement('tr');
+    if (boardPresets?.active === slot) row.className = 'active';
+    const name = cell(!boardPresets ? '未確認' : preset ? preset.name || '（名前なし）' : '空き');
+    if (!preset) name.className = 'empty';
+    if (preset?.name) name.title = preset.name;
+    const actions = document.createElement('td');
+    actions.append(
+      button('今の表示を登録', busy || width !== 64 || height !== 64, () => registerBoardPreset(slot)),
+      button('表示', busy || !preset, () => showBoardPreset(slot)),
+      button('名前を変える', busy || !preset, () => renameBoardPreset(slot)),
+      button('削除', busy || !preset, () => deleteBoardPreset(slot)),
+    );
+    row.append(cell(String(slot)), name,
+      cell(preset ? (preset.animated ? `動画 ${preset.frames}フレーム` : '静止画') : ''), actions);
+    rows.push(row);
+  }
+  $('board-slots').tBodies[0].replaceChildren(...rows);
+  const active = boardPresets?.active;
+  $('board-active').textContent = !boardPresets
+    ? '「基板から読み込む」で、基板に登録したプリセットを確認できます。'
+    : `基板の表示: ${active ? presetLabel(active) : '通常の表示'}`;
+}
+
+function ask({ title, message = '', value, confirm = 'OK' }) {
+  const dialog = $('ask-dialog');
+  $('ask-title').textContent = title;
+  $('ask-message').textContent = message;
+  $('ask-message').hidden = !message;
+  $('ask-field').hidden = value === undefined;
+  $('ask-value').value = value ?? '';
+  $('confirm-ask').textContent = confirm;
+  return new Promise(resolve => {
+    const finish = result => {
+      dialog.close();
+      resolve(result);
+    };
+    $('ask-form').onsubmit = event => {
+      event.preventDefault();
+      finish(value === undefined ? '' : $('ask-value').value);
+    };
+    $('cancel-ask').onclick = () => finish(null);
+    dialog.oncancel = event => {
+      event.preventDefault();
+      finish(null);
+    };
+    dialog.showModal();
+    if (value !== undefined) $('ask-value').select();
+  });
+}
+
+async function askPresetName(title, initial) {
+  const answer = await ask({
+    title, value: initial, confirm: '決定',
+    message: `名前はUTF-8で${presetNameBytes}バイト（日本語ならおよそ16文字）までです。`,
+  });
+  return answer === null ? null : fitName(answer.trim());
+}
+
+const shortened = truncated => (truncated ? `（名前が${presetNameBytes}バイトを超えたため短くしました）` : '');
+
+function boardTask(purpose, work) {
+  return useBoard({ reuse: true, purpose, stopped: '基板の操作を停止しました' }, work);
+}
+
+async function refreshBoard(link, signal) {
+  boardPresets = await listPresets(link, { signal });
+}
+
+function loadBoardPresets() {
+  return boardTask('connect', async (link, signal) => {
+    report('基板のプリセットを読み込み中…');
+    boardPresets = await listPresets(link, { signal });
+    report(`基板のプリセットを読み込みました（${boardPresets.slots.filter(Boolean).length}件）`);
+  });
+}
+
+async function registerBoardPreset(slot) {
+  if (panelWrite || mirrorControl) return;
+  const answer = await askPresetName(`プリセット${slot}に今の表示を登録`,
+    boardPresets?.slots[slot - 1]?.name || `プリセット${slot}`);
+  if (!answer || current().grid.width !== 64 || current().grid.height !== 64) return;
+  const { frames } = state;
+  await boardTask('preset', async (link, signal, options) => {
+    report(`基板のプリセット${slot}に書き込み中（${frames.length}フレーム）…`);
+    await sendPreset(link, slot, answer.name, frames, Number($('brightness').value), colorOrder.value,
+      (sent, total) => {
+        if (!signal.aborted) report(`基板のプリセット${slot}に書き込み中  ${sent} / ${total} フレーム`);
+      }, options);
+    await refreshBoard(link, signal);
+    report(`今の表示を${presetLabel(slot)}として基板に登録しました${shortened(answer.truncated)}`);
+  });
+}
+
+function showBoardPreset(slot) {
+  return boardTask('connect', async (link, signal) => {
+    await showPreset(link, slot, { signal });
+    await refreshBoard(link, signal);
+    report(slot ? `基板に${presetLabel(slot)}を表示しました` : '基板を通常の表示に戻しました');
+  });
+}
+
+async function renameBoardPreset(slot) {
+  if (panelWrite || mirrorControl) return;
+  const answer = await askPresetName(`プリセット${slot}の名前を変える`, boardPresets?.slots[slot - 1]?.name ?? '');
+  if (!answer) return;
+  await boardTask('connect', async (link, signal) => {
+    await renamePreset(link, slot, answer.name, { signal });
+    await refreshBoard(link, signal);
+    report(`プリセット${slot}の名前を「${answer.name}」に変えました${shortened(answer.truncated)}`);
+  });
+}
+
+async function deleteBoardPreset(slot) {
+  if (panelWrite || mirrorControl) return;
+  const label = presetLabel(slot);
+  const answer = await ask({
+    title: 'プリセットを削除', confirm: '削除',
+    message: `基板から${label}を削除します。元に戻せません。`,
+  });
+  if (answer === null) return;
+  await boardTask('connect', async (link, signal) => {
+    await deletePreset(link, slot, { signal });
+    await refreshBoard(link, signal);
+    report(`基板から${label}を削除しました`);
+  });
+}
+
+$('board-presets').onclick = () => {
+  $('board-status').textContent = '';
+  renderBoardPresets();
+  boardDialog.showModal();
+};
+$('board-close').onclick = () => boardDialog.close();
+$('board-stop').onclick = stopBoardOperation;
+$('board-load').onclick = loadBoardPresets;
+$('board-normal').onclick = () => showBoardPreset(0);
 
 const screenDialog = $('screen-dialog');
 let screenRequest;

@@ -8,7 +8,8 @@ const { alignFaces } = require('./face-registration.cjs');
 const scheme = 'ledboard';
 const host = 'editor';
 const entry = `${scheme}://${host}/index.html`;
-const assets = new Set(['/index.html', '/style.css', '/editor.mjs', '/model.mjs', '/media.mjs', '/serial.mjs', '/presets.mjs']);
+const assets = new Set(['/index.html', '/style.css', '/editor.mjs', '/model.mjs', '/media.mjs', '/serial.mjs', '/presets.mjs',
+  '/bluetooth.mjs']);
 const smokeTest = process.argv.includes('--smoke-test');
 protocol.registerSchemesAsPrivileged([{ scheme, privileges: { standard: true, secure: true } }]);
 
@@ -45,7 +46,7 @@ async function start() {
   });
   const isWindow = contents => contents === window.webContents && contents.getURL() === entry;
   const allows = (contents, permission, origin) =>
-    isWindow(contents) && ['serial', 'display-capture'].includes(permission) && isEditorURL(origin);
+    isWindow(contents) && ['serial', 'bluetooth', 'display-capture'].includes(permission) && isEditorURL(origin);
   browser.setPermissionCheckHandler(allows);
   browser.setPermissionRequestHandler((contents, permission, callback, details) =>
     callback(allows(contents, permission, details.requestingUrl)));
@@ -95,6 +96,35 @@ async function start() {
     if (id === '' || selection.ports.has(id)) finishSelection(id);
   });
   window.on('closed', () => finishSelection());
+
+  // Electron emits this event again with the full list whenever a device is discovered,
+  // so one request keeps a single chooser and only the latest callback is answered.
+  let bluetoothSelection;
+  function finishBluetooth(id = '') {
+    const callback = bluetoothSelection?.callback;
+    bluetoothSelection = undefined;
+    callback?.(id);
+  }
+  window.webContents.on('select-bluetooth-device', (event, devices, callback) => {
+    event.preventDefault();
+    if (window.webContents.getURL() !== entry) {
+      callback('');
+      return;
+    }
+    bluetoothSelection ??= { id: randomUUID() };
+    bluetoothSelection.callback = callback;
+    bluetoothSelection.devices = new Map(devices.map(device => [device.deviceId, {
+      id: device.deviceId, label: device.deviceName || 'Bluetooth機器',
+    }]));
+    window.webContents.send('board:bluetooth-choices', {
+      request: bluetoothSelection.id, devices: [...bluetoothSelection.devices.values()],
+    });
+  });
+  ipcMain.on('board:choose-bluetooth', (event, request, id) => {
+    if (!isWindow(event.sender) || !bluetoothSelection || bluetoothSelection.id !== request) return;
+    if (id === '' || bluetoothSelection.devices.has(id)) finishBluetooth(id);
+  });
+  window.on('closed', () => finishBluetooth());
 
   let screenSelection;
   browser.setDisplayMediaRequestHandler(async (request, callback) => {

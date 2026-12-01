@@ -50,52 +50,77 @@ function checkError(line, version) {
     STORAGE: '制御基板で表示を保存できませんでした。',
     CHECKSUM: '受信内容にずれがありました。もう一度書き込んでください。',
     TIMEOUT: '制御基板への送信が時間内に完了しませんでした。',
+    SLOT: 'プリセットの番号が正しくありません。',
+    EMPTY: 'そのプリセットは空です。',
+    BUSY: '別の接続で転送中です。',
+    LIVE: '画面ミラーリング中のため操作できません。ミラーリングを止めてください。',
   };
   throw new Error(errors[line.split(' ').at(-1)] ?? `制御基板の応答: ${line}`, { cause: line });
 }
 
-async function connect(link, version, signal) {
-  const deadline = performance.now() + 5000;
-  let ready = false;
+async function connect(link, version, signal, inspect) {
+  const deadline = performance.now() + (link.connectTimeout ?? 5000);
+  let ready;
   while (!ready && performance.now() < deadline) {
     signal?.throwIfAborted();
-    await link.write(encoder.encode(`${version} PING\n`));
-    const replyDeadline = Math.min(deadline, performance.now() + 450);
+    await link.write(encoder.encode(`${version} PING
+`));
+    const replyDeadline = Math.min(deadline, performance.now() + (link.pingInterval ?? 450));
     while (!ready && performance.now() < replyDeadline) {
       const line = await link.readLine(replyDeadline - performance.now());
       signal?.throwIfAborted();
       if (line === null) break;
-      if (line.startsWith(`${version} READY 64 64 `)) ready = true;
-      if (line.endsWith('ERROR PANEL') || line.endsWith('ERROR STORAGE')) checkError(line, version);
+      if (line.startsWith(`${version} READY 64 64 `)) ready = line;
+      if (line.endsWith('ERROR PANEL') || line.endsWith('ERROR STORAGE') || line.endsWith('ERROR BUSY')) {
+        checkError(line, version);
+      }
+      inspect?.(line);
     }
   }
   signal?.throwIfAborted();
   if (!ready) {
+    const where = link.kind === 'bluetooth' ? 'Bluetooth接続' : 'USBポート';
     const errors = {
-      'LED64/1': '掲示板から応答がありません。USBポートとファームウェアを確認してください。',
-      'LED64/2': '動画・点滅用の受信用プログラムから応答がありません。USBポートとファームウェアを確認してください。',
-      'LED64/3': '画面ミラーリングに対応したファームウェアから応答がありません。USBポートとファームウェアを確認してください。',
+      'LED64/1': `掲示板から応答がありません。${where}とファームウェアを確認してください。`,
+      'LED64/2': `動画・点滅用の受信用プログラムから応答がありません。${where}とファームウェアを確認してください。`,
+      'LED64/3': `画面ミラーリングに対応したファームウェアから応答がありません。${where}とファームウェアを確認してください。`,
+      'LED64/4': `プリセットに対応したファームウェアから応答がありません。${where}とファームウェアを確認してください。`,
     };
     throw new Error(errors[version]);
   }
 
-  return async (command, expected, payload = new Uint8Array()) => {
-    const header = encoder.encode(`${version} ${command}\n`);
+  const failure = {
+    'LED64/3': '掲示板から映像転送の応答が届きませんでした。',
+    'LED64/4': '掲示板から応答が届きませんでした。',
+  }[version] ?? '基板から保存完了の応答が届きませんでした。';
+  // Waits for the next reply line that `match` accepts; board errors are thrown.
+  const receive = async match => {
+    const end = performance.now() + (link.replyTimeout ?? 5000);
+    while (performance.now() < end) {
+      const line = await link.readLine(end - performance.now());
+      if (line === null) break;
+      const result = match(line);
+      if (result !== undefined) return result;
+      checkError(line, version);
+    }
+    throw new Error(failure);
+  };
+  // Sends one command and resolves with the first reply line that `match` accepts.
+  const ask = async (command, match, payload = new Uint8Array()) => {
+    const header = encoder.encode(`${version} ${command}
+`);
     const packet = new Uint8Array(header.length + payload.length);
     packet.set(header);
     packet.set(payload, header.length);
     await link.write(packet);
-    const end = performance.now() + 5000;
-    while (performance.now() < end) {
-      const line = await link.readLine(end - performance.now());
-      if (line === null) break;
-      if (line === `${version} ${expected}`) return;
-      checkError(line, version);
-    }
-    throw new Error(version === 'LED64/3'
-      ? '掲示板から映像転送の応答が届きませんでした。'
-      : '基板から保存完了の応答が届きませんでした。');
+    return receive(match);
   };
+  const exchange = (command, expected, payload) =>
+    ask(command, line => (line === `${version} ${expected}` ? true : undefined), payload);
+  exchange.ask = ask;
+  exchange.receive = receive;
+  exchange.ready = ready;
+  return exchange;
 }
 
 export async function sendFrames(
@@ -138,6 +163,155 @@ export async function sendFrames(
   }
   beginSaving();
   await exchange('COMMIT', `OK ${frames.length}`);
+}
+
+export const presetSlots = 8;
+export const presetNameBytes = 48;
+export const presetsUnsupported =
+  'この掲示板のファームウェアはプリセットに対応していません。受信用プログラムを更新してください。';
+const hexBytes = /^(?:[0-9a-f]{2})*$/i;
+
+// Shortens a name to the board limit without splitting a character.
+export function fitName(name, limit = presetNameBytes) {
+  let size = 0;
+  let fitted = '';
+  for (const character of String(name)) {
+    size += encoder.encode(character).length;
+    if (size > limit) return { name: fitted, truncated: true };
+    fitted += character;
+  }
+  return { name: fitted, truncated: false };
+}
+
+export function encodeName(name) {
+  const bytes = encoder.encode(name);
+  if (bytes.length > presetNameBytes) throw new Error(`名前は${presetNameBytes}バイト以内にしてください。`);
+  if (!bytes.length) return '-';
+  return Array.from(bytes, byte => byte.toString(16).toUpperCase().padStart(2, '0')).join('');
+}
+
+export function decodeName(hex) {
+  if (hex === '-' || hex === undefined) return '';
+  if (!hexBytes.test(hex)) throw new Error('基板から届いた名前を読み取れませんでした。');
+  const bytes = Uint8Array.from(hex.match(/../g) ?? [], pair => parseInt(pair, 16));
+  return new TextDecoder().decode(bytes);
+}
+
+function validSlot(slot, allowNormal = false) {
+  if (!Number.isInteger(slot) || slot < (allowNormal ? 0 : 1) || slot > presetSlots) {
+    throw new Error('プリセットの番号が正しくありません。');
+  }
+}
+
+function parseReady(line) {
+  const [, , , , slots, active] = line.split(' ');
+  return {
+    maxSlots: Number(slots) || presetSlots,
+    active: Number(active) || 0,
+  };
+}
+
+// Opens a LED64/4 session.
+async function openPresets(link, { signal } = {}) {
+  const exchange = await connect(link, 'LED64/4', signal, line => {
+    // Firmware without presets answers unknown LED64/4 lines through the still receiver.
+    if (line === 'LED64/4 ERROR COMMAND' || line === 'LED64/1 ERROR COMMAND') {
+      throw new Error(presetsUnsupported, { cause: line });
+    }
+    if (line.endsWith(' ERROR LIVE') || line.endsWith(' ERROR BUSY')) checkError(line, line.split(' ')[0]);
+  });
+  signal?.throwIfAborted();
+  return exchange;
+}
+
+export async function listPresets(link, { signal } = {}) {
+  const exchange = await openPresets(link, { signal });
+  const { maxSlots, active } = parseReady(exchange.ready);
+  const slots = Array(Math.min(maxSlots, presetSlots)).fill(null);
+  let filled = 0;
+  signal?.throwIfAborted();
+  let line = await exchange.ask('LIST', accept);
+  for (;; line = await exchange.receive(accept)) {
+    if (line.end) {
+      if (line.count !== filled) throw new Error('基板のプリセット一覧を最後まで受け取れませんでした。');
+      return { maxSlots, active, slots };
+    }
+    slots[line.slot - 1] = line.preset;
+    filled++;
+  }
+
+  function accept(line) {
+    const parts = line.split(' ');
+    if (parts[0] !== 'LED64/4') return undefined;
+    if (parts[1] === 'END' && parts.length === 3) return { end: true, count: Number(parts[2]) };
+    if (parts[1] !== 'SLOT' || parts.length !== 6) return undefined;
+    const slot = Number(parts[2]);
+    const frames = Number(parts[4]);
+    if (!Number.isInteger(slot) || slot < 1 || slot > slots.length || !['STILL', 'ANIM'].includes(parts[3]) ||
+        !Number.isInteger(frames) || frames < 1) {
+      throw new Error(`基板のプリセット一覧を読み取れませんでした: ${line}`);
+    }
+    return { slot, preset: { slot, animated: parts[3] === 'ANIM', frames, name: decodeName(parts[5]) } };
+  }
+}
+
+export async function showPreset(link, slot, { signal } = {}) {
+  validSlot(slot, true);
+  const exchange = await openPresets(link, { signal });
+  signal?.throwIfAborted();
+  await exchange(`SHOW ${slot}`, `SHOWING ${slot}`);
+  return slot;
+}
+
+export async function deletePreset(link, slot, { signal } = {}) {
+  validSlot(slot);
+  const exchange = await openPresets(link, { signal });
+  signal?.throwIfAborted();
+  await exchange(`DELETE ${slot}`, `DELETED ${slot}`);
+}
+
+export async function renamePreset(link, slot, name, { signal } = {}) {
+  validSlot(slot);
+  const hex = encodeName(name);
+  const exchange = await openPresets(link, { signal });
+  signal?.throwIfAborted();
+  await exchange(`NAME ${slot} ${hex}`, `NAMED ${slot}`);
+}
+
+export async function sendPreset(
+  link, slot, name, frames, brightness, order, progress = () => {}, { signal, willCommit = () => {} } = {},
+) {
+  validSlot(slot);
+  const hex = encodeName(name);
+  if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  if (!frames.length || frames.length > 96) throw new Error('プリセットには1〜96フレームを登録できます。');
+  if (frames.some(item => !Number.isInteger(item.milliseconds) || item.milliseconds < 1 ||
+      item.milliseconds > 60000)) {
+    throw new Error('フレームの表示時間は1〜60000 msにしてください。');
+  }
+  const exchange = await openPresets(link, { signal });
+  const beginSaving = () => {
+    signal?.throwIfAborted();
+    willCommit();
+  };
+  signal?.throwIfAborted();
+  if (frames.length === 1) {
+    const bytes = packPixels(frames[0].grid, false, order);
+    const crc = checksum(bytes);
+    beginSaving();
+    await exchange(`STILL ${slot} ${crc} ${brightness} 0 ${hex}`, `OK ${slot} ${crc}`, bytes);
+    progress(1, 1);
+    return;
+  }
+  await exchange(`BEGIN ${slot} ${frames.length} ${brightness} 0 ${hex}`, 'OPEN');
+  for (const [index, item] of frames.entries()) {
+    signal?.throwIfAborted();
+    const bytes = packPixels(item.grid, true, order);
+    await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
+    progress(index + 1, frames.length);
+  }
+  beginSaving();
+  await exchange('COMMIT', `OK ${slot} ${frames.length}`);
 }
 
 export function packMirrorPixels(grid, order = 'RGB') {
@@ -187,7 +361,7 @@ export function mirrorPanel(port, brightness, order, readFrame, signal, onReady)
   return withPort(port, link => sendMirror(link, brightness, order, readFrame, signal, onReady));
 }
 
-async function withPort(port, transfer) {
+export async function withPort(port, transfer) {
   await port.open({ baudRate: 115200, bufferSize: 16384 });
   const reader = port.readable.getReader();
   const writer = port.writable.getWriter();
@@ -213,6 +387,7 @@ async function withPort(port, transfer) {
   })();
 
   const link = {
+    kind: 'usb',
     async write(packet) {
       let timer;
       try {
