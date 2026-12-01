@@ -86,6 +86,7 @@ dialog::backdrop { background: #12203465; }
 dialog h2 { font-size: 17px; margin-bottom: 13px; }
 dialog label { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
 #ports, #brightness, #color-order { flex: 1; min-width: 132px; }
+#scan-bluetooth { margin-right: auto; }
 #screens { min-width: 145px; max-width: 340px; }
 #crop-dialog { min-width: min(450px, 92vw); }
 #crop-dialog p { color: var(--muted); }
@@ -95,3 +96,19 @@ dialog label { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
 .dialog-hint { font-size: 12px; color: var(--muted); max-width: 320px; }
 .dialog-actions { margin-top: 16px; justify-content: flex-end; }
 .hidden-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#board-dialog { width: min(720px, 94vw); }
+.board-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.board-tools label { margin: 0; }
+#board-active { max-width: none; margin-top: 10px; }
+#board-slots { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+#board-slots th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; }
+#board-slots th, #board-slots td { padding: 5px 6px; border-bottom: 1px solid var(--line); }
+#board-slots td:nth-child(2) { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#board-slots td:last-child { white-space: nowrap; text-align: right; }
+#board-slots td:last-child button { font-size: 12px; padding: 3px 7px; margin-left: 4px; }
+#board-slots tr.active td { background: #e8f0fc; }
+#board-slots .empty { color: var(--muted); }
+#board-status { min-height: 1.4em; margin-top: 10px; font-size: 12px; color: var(--muted); }
+#board-status.error { color: #a02432; }
+#ask-value { flex: 1; min-width: 200px; }
+#ask-field[hidden], #ask-message[hidden] { display: none; }
