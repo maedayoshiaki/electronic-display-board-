@@ -71,7 +71,7 @@ enum ScreenMirror {
         guard let image = renderer.createCGImage(image, from: image.extent.integral) else {
             throw BoardError.invalidImage
         }
-        return try DotGrid.image(image, width: SerialLink.width, height: SerialLink.height)
+        return try DotGrid.image(image, width: BoardLink.width, height: BoardLink.height)
     }
 }
 

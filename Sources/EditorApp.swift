@@ -262,6 +262,27 @@ final class EditorState {
 }
 
 struct EditorView: View {
+    private enum ConnectionKind: String {
+        case usb, bluetooth
+    }
+
+    private enum ConnectionPurpose {
+        case write, mirror, presets
+
+        var title: String {
+            switch self {
+            case .write: "ESP32-LEDPROに書き込む"
+            case .mirror: "画面ミラーリング"
+            case .presets: "基板のプリセット"
+            }
+        }
+    }
+
+    private enum BoardTarget: Equatable, Sendable {
+        case usb(String)
+        case bluetooth(UUID)
+    }
+
     private struct MirrorPreview: Identifiable {
         let id = UUID()
         let image: CGImage
@@ -285,11 +306,17 @@ struct EditorView: View {
     @State private var resizing = false
     @State private var columns = 64
     @State private var rows = 64
-    @State private var showingUSB = false
-    @State private var writeTask: Task<Void, Error>?
+    @State private var showingConnection = false
+    @State private var connectionPurpose: ConnectionPurpose = .write
+    @State private var bluetooth = BluetoothBoard()
+    @State private var selectedBluetooth: UUID?
+    @State private var lastPanelBluetooth: UUID?
+    @State private var boardPresets: BoardPresets?
+    @State private var boardPresetProblem: String?
+    @AppStorage("panelConnection") private var connectionKind: ConnectionKind = .usb
+    @State private var writeTask: Task<Void, Never>?
     @State private var stoppingWrite = false
     @State private var committingWrite = false
-    @State private var choosingMirror = false
     @State private var mirrorTask: Task<Void, Never>?
     @State private var mirrorPreview: MirrorPreview?
     @State private var cropContinuation: CheckedContinuation<CGRect?, Error>?
@@ -299,6 +326,20 @@ struct EditorView: View {
     @AppStorage("panelBrightness") private var brightness = 64
 
     private var sending: Bool { writeTask != nil }
+
+    private var activeConnectionKind: ConnectionKind {
+        connectionPurpose == .mirror ? .usb : connectionKind
+    }
+
+    private var selectedTarget: BoardTarget? {
+        switch activeConnectionKind {
+        case .usb:
+            return selectedPort.isEmpty ? nil : .usb(selectedPort)
+        case .bluetooth:
+            guard let selectedBluetooth, bluetooth.devices.contains(where: { $0.id == selectedBluetooth }) else { return nil }
+            return .bluetooth(selectedBluetooth)
+        }
+    }
 
     private var writeButtonTitle: String {
         if stoppingWrite { return "停止中…" }
@@ -343,11 +384,10 @@ struct EditorView: View {
                     if sending {
                         stopWriting()
                     } else {
-                        choosingMirror = false
-                        showingUSB = true
+                        openConnection(.write)
                     }
                 } label: {
-                    Label(writeButtonTitle, systemImage: sending ? "stop.circle" : "cable.connector")
+                    Label(writeButtonTitle, systemImage: sending ? "stop.circle" : "arrow.up.to.line")
                         .labelStyle(.titleAndIcon)
                 }
                 .disabled(stoppingWrite || committingWrite || mirrorTask != nil)
@@ -355,8 +395,7 @@ struct EditorView: View {
                     if let mirrorTask {
                         mirrorTask.cancel()
                     } else {
-                        choosingMirror = true
-                        showingUSB = true
+                        openConnection(.mirror)
                     }
                 } label: {
                     Label(mirrorTask == nil ? "画面ミラーリング" : "ミラーリングを停止",
@@ -369,12 +408,21 @@ struct EditorView: View {
         .onDisappear {
             mirrorTask?.cancel()
             if !committingWrite { writeTask?.cancel() }
+            bluetooth.stopScanning()
+            if !sending { bluetooth.disconnect() }
         }
         .onChange(of: editor.faceZoom) { _, value in
             if let value { faceZoom = Double(value) }
         }
-        .sheet(isPresented: $showingUSB) {
-            usbForm.onAppear(perform: refreshPorts)
+        .sheet(isPresented: $showingConnection, onDismiss: bluetooth.stopScanning) {
+            connectionForm
+                .onAppear(perform: refreshConnection)
+                .onChange(of: connectionKind) { _, _ in refreshConnection() }
+                .onChange(of: selectedTarget) { _, _ in
+                    boardPresets = nil
+                    boardPresetProblem = nil
+                }
+                .interactiveDismissDisabled(sending)
         }
         .sheet(item: $mirrorPreview, onDismiss: { finishCrop(.failure(CancellationError())) }) { preview in
             MirrorCropView(image: preview.image) { region in
@@ -728,6 +776,8 @@ struct EditorView: View {
                     .disabled(sending || mirrorTask != nil)
             }
             Spacer()
+            Button("基板のプリセット…") { openConnection(.presets) }
+                .disabled(sending || mirrorTask != nil)
             Button("今の表示を登録…") { registeringPreset = true }
                 .disabled(!matchesPanel)
                 .popover(isPresented: $registeringPreset) {
@@ -775,9 +825,76 @@ struct EditorView: View {
         .padding(16)
     }
 
-    private var usbForm: some View {
+    private var connectionForm: some View {
         VStack(alignment: .leading, spacing: 13) {
-            Text(choosingMirror ? "画面ミラーリング" : "ESP32-LEDPROに書き込む").font(.headline)
+            Text(connectionPurpose.title).font(.headline)
+            if connectionPurpose != .mirror {
+                Picker("接続", selection: $connectionKind) {
+                    Text("USB").tag(ConnectionKind.usb)
+                    Text("Bluetooth").tag(ConnectionKind.bluetooth)
+                }
+                .pickerStyle(.segmented)
+                .disabled(sending)
+            }
+            connectionPicker.disabled(sending)
+            HStack {
+                Text("明るさ")
+                Slider(
+                    value: Binding(get: { Double(brightness) }, set: { brightness = Int($0) }),
+                    in: 8...128, step: 1
+                ) { Text("明るさ") }
+                .labelsHidden()
+                Text("\(Int((Double(brightness) / 255 * 100).rounded()))%")
+                    .monospacedDigit()
+                    .frame(width: 36, alignment: .trailing)
+            }
+            .disabled(sending)
+            if connectionPurpose == .presets {
+                Divider()
+                BoardPresetControls(presets: boardPresets, available: selectedTarget != nil && !sending,
+                                    canSave: matchesPanel, perform: performPresetAction)
+                if let boardPresetProblem {
+                    Text(boardPresetProblem).font(.caption).foregroundStyle(.red)
+                } else if let message = editor.message {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
+            } else if connectionPurpose == .mirror {
+                Text("画面やウインドウを選んだあと、プレビューで映す範囲を指定できます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !matchesPanel {
+                Text("実機には64 × 64ドットのグリッドを使用してください。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(connectionPurpose == .presets ? "閉じる" : "キャンセル") { showingConnection = false }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(sending)
+                Spacer()
+                if connectionPurpose == .presets {
+                    if sending {
+                        Button(writeButtonTitle, action: stopWriting)
+                            .disabled(stoppingWrite || committingWrite)
+                    }
+                } else {
+                    Button(connectionPurpose == .mirror ? "共有する画面を選ぶ" : "書き込む") {
+                        if connectionPurpose == .mirror { startMirroring() }
+                        else if let target = selectedTarget { sendToPanel(target) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(selectedTarget == nil || (connectionPurpose == .write && !matchesPanel))
+                }
+            }
+        }
+        .padding(17)
+        .frame(width: connectionPurpose == .presets ? 515 : 380)
+    }
+
+    @ViewBuilder private var connectionPicker: some View {
+        switch activeConnectionKind {
+        case .usb:
             HStack {
                 Picker("USBポート", selection: $selectedPort) {
                     Text(ports.isEmpty ? "未接続" : "選択してください").tag("")
@@ -790,45 +907,28 @@ struct EditorView: View {
                         .labelStyle(.iconOnly)
                 }
             }
+        case .bluetooth:
             HStack {
-                Text("明るさ")
-                Slider(
-                    value: Binding(get: { Double(brightness) }, set: { brightness = Int($0) }),
-                    in: 8...128, step: 1
-                ) { Text("明るさ") }
-                .labelsHidden()
-                Text("\(Int((Double(brightness) / 255 * 100).rounded()))%")
-                    .monospacedDigit()
-                    .frame(width: 36, alignment: .trailing)
-            }
-            if choosingMirror {
-                Text("画面やウインドウを選んだあと、プレビューで映す範囲を指定できます。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if !matchesPanel {
-                Text("実機には64 × 64ドットのグリッドを使用してください。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            HStack {
-                Button("キャンセル") { showingUSB = false }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(choosingMirror ? "共有する画面を選ぶ" : "書き込む") {
-                    if choosingMirror { startMirroring() }
-                    else { sendToPanel(port: selectedPort) }
+                Picker("掲示板", selection: $selectedBluetooth) {
+                    Text("選択してください").tag(nil as UUID?)
+                    ForEach(bluetooth.devices) { device in
+                        Text(bluetooth.connectedID == device.id ? "\(device.name)（接続中）" : device.name)
+                            .tag(Optional(device.id))
+                    }
                 }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selectedPort.isEmpty || (!choosingMirror && !matchesPanel))
+                Button("探し直す", action: searchBluetooth)
+                if bluetooth.connectedID != nil {
+                    Button("切断", action: bluetooth.disconnect)
+                }
+            }
+            if let message = bluetooth.scanMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(17)
-        .frame(width: 340)
     }
 
     private var matchesPanel: Bool {
-        editor.grid.width == SerialLink.width && editor.grid.height == SerialLink.height
+        editor.grid.width == BoardLink.width && editor.grid.height == BoardLink.height
     }
 
     private var timeline: some View {
@@ -992,7 +1092,7 @@ struct EditorView: View {
     }
 
     private func recallPreset(_ preset: DisplayPreset) {
-        guard !sending, mirrorTask == nil, !showingUSB else { return }
+        guard !sending, mirrorTask == nil, !showingConnection else { return }
         do {
             let project = try preset.load()
             cancelAnimationImport()
@@ -1003,13 +1103,20 @@ struct EditorView: View {
                 preview = true
             }
             editor.message = "「\(preset.title)」を開きました"
-            refreshPorts()
-            if let port = lastPanelPort, ports.contains(port) {
-                sendToPanel(port: port)
-            } else {
-                choosingMirror = false
-                showingUSB = true
+            switch connectionKind {
+            case .usb:
+                refreshPorts()
+                if let port = lastPanelPort, ports.contains(port) {
+                    sendToPanel(.usb(port))
+                    return
+                }
+            case .bluetooth:
+                if let id = lastPanelBluetooth, bluetooth.devices.contains(where: { $0.id == id }) {
+                    sendToPanel(.bluetooth(id))
+                    return
+                }
             }
+            openConnection(.write)
         } catch {
             editor.problem = error.localizedDescription
         }
@@ -1022,42 +1129,133 @@ struct EditorView: View {
         }
     }
 
-    private func sendToPanel(port: String) {
-        guard !sending, mirrorTask == nil else { return }
+    private func openConnection(_ purpose: ConnectionPurpose) {
+        connectionPurpose = purpose
+        if purpose == .presets {
+            boardPresets = nil
+            boardPresetProblem = nil
+            editor.message = nil
+        }
+        showingConnection = true
+    }
+
+    private func refreshConnection() {
+        switch activeConnectionKind {
+        case .usb:
+            bluetooth.stopScanning()
+            if connectionPurpose != .mirror { bluetooth.disconnect() }
+            refreshPorts()
+        case .bluetooth:
+            if bluetooth.devices.isEmpty { searchBluetooth() }
+        }
+    }
+
+    private func searchBluetooth() {
+        if selectedBluetooth != bluetooth.connectedID { selectedBluetooth = nil }
+        bluetooth.startScanning()
+    }
+
+    private func sendToPanel(_ target: BoardTarget) {
+        guard matchesPanel else { return }
         let project = editor.project
         let brightness = brightness
-        showingUSB = false
-        editor.message = "掲示板に書き込み中（\(project.frames.count)フレーム）…"
-
-        let worker = Task.detached(priority: .userInitiated) {
-            try await SerialLink.send(project, port: port, brightness: brightness) { sent, total in
-                if !stoppingWrite {
-                    editor.message = "掲示板に書き込み中  \(sent) / \(total) フレーム"
-                }
-            } willCommit: {
-                committingWrite = true
-                editor.message = "掲示板で保存を確定中…"
-            }
+        showingConnection = false
+        runBoardOperation(on: target, message: "掲示板に書き込み中（\(project.frames.count)フレーム）…") { transport, progress in
+            try await BoardLink.send(project, over: transport, brightness: brightness, progress: progress)
+            return "掲示板に表示を保存しました"
         }
-        writeTask = worker
-        Task {
-            defer {
-                writeTask = nil
-                stoppingWrite = false
-                committingWrite = false
+    }
+
+    private func performPresetAction(_ action: BoardPresetAction) {
+        guard let target = selectedTarget else { return }
+        let project = editor.project
+        let brightness = brightness
+        boardPresetProblem = nil
+        runBoardOperation(on: target, message: "基板のプリセットと通信中…", inPresetSheet: true) { transport, progress in
+            if case .list = action {
+                let value = try await BoardPresets.read(over: transport)
+                await MainActor.run { boardPresets = value }
+                return "基板のプリセットを読み込みました"
             }
+            let message = try await BoardPresets.change(action, project: project, brightness: brightness,
+                                                        over: transport, progress: progress)
             do {
-                try await worker.value
-                lastPanelPort = port
-                editor.message = "掲示板に表示を保存しました"
+                let value = try await BoardPresets.read(over: transport)
+                await MainActor.run { boardPresets = value }
             } catch {
-                if worker.isCancelled {
-                    editor.message = "書き込みを停止しました"
-                } else {
-                    if lastPanelPort == port { lastPanelPort = nil }
-                    editor.message = "掲示板への書き込みを完了できませんでした"
-                    editor.problem = error.localizedDescription
+                await MainActor.run {
+                    boardPresets = nil
+                    boardPresetProblem = "\(message)。一覧を更新できませんでした。\(error.localizedDescription)"
                 }
+            }
+            return message
+        }
+    }
+
+    private func runBoardOperation(
+        on target: BoardTarget, message: String, inPresetSheet: Bool = false,
+        work: @escaping @Sendable (any BoardTransport, BoardWriteProgress) async throws -> String
+    ) {
+        guard !sending, mirrorTask == nil else { return }
+        editor.message = message
+        let bluetooth = bluetooth
+        let progress = BoardWriteProgress { sent, total in
+            if !stoppingWrite {
+                editor.message = "掲示板に書き込み中  \(sent) / \(total) フレーム"
+            }
+        } willCommit: {
+            committingWrite = true
+            editor.message = "掲示板の処理を確定中…"
+        }
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let transport: any BoardTransport
+            switch target {
+            case .usb(let port):
+                transport = try SerialLink.open(port: port)
+            case .bluetooth(let id):
+                try await bluetooth.open(id)
+                transport = bluetooth
+            }
+            return try await work(transport, progress)
+        }
+        writeTask = Task {
+            await withTaskCancellationHandler {
+                defer {
+                    writeTask = nil
+                    stoppingWrite = false
+                    committingWrite = false
+                }
+                do {
+                    editor.message = try await worker.value
+                    switch target {
+                    case .usb(let port): lastPanelPort = port
+                    case .bluetooth(let id): lastPanelBluetooth = id
+                    }
+                } catch {
+                    if case .bluetooth = target {
+                        if let linkError = error as? LinkError, case .controller = linkError {
+                            // A board-level error does not invalidate a healthy BLE connection.
+                        } else {
+                            bluetooth.disconnect()
+                        }
+                    }
+                    if worker.isCancelled {
+                        editor.message = "書き込みを停止しました"
+                    } else {
+                        switch target {
+                        case .usb(let port):
+                            if lastPanelPort == port { lastPanelPort = nil }
+                        case .bluetooth(let id):
+                            if lastPanelBluetooth == id { lastPanelBluetooth = nil }
+                        }
+                        editor.message = "掲示板との操作を完了できませんでした"
+                        if inPresetSheet { boardPresetProblem = error.localizedDescription }
+                        else { editor.problem = error.localizedDescription }
+                    }
+                }
+            } onCancel: {
+                worker.cancel()
             }
         }
     }
@@ -1072,7 +1270,7 @@ struct EditorView: View {
     private func startMirroring() {
         let port = selectedPort
         let brightness = brightness
-        showingUSB = false
+        showingConnection = false
         editor.message = "共有する画面を選択…"
         mirrorTask = Task {
             defer { mirrorTask = nil }
