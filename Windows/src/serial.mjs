@@ -19,18 +19,27 @@ export function checksum(bytes) {
   return ((crc ^ 0xffffffff) >>> 0).toString(16).toUpperCase().padStart(8, '0');
 }
 
-export function packPixels(grid, animated, order = 'RGB') {
+// Brightness is the board's 0-255 level. Receivers before 24-bit animations accept up to 128 (50 %).
+export const minBrightness = 8;
+export const maxBrightness = 255;
+export const legacyMaxBrightness = 128;
+export const brightnessNeedsUpdate =
+  '明るさを50%より上げるには、ESP32-LEDPROの受信用プログラムを更新してください。';
+
+// Animated frames are RGB565 unless the receiver accepts 24-bit (RGB888) animations.
+export function packPixels(grid, animated, order = 'RGB', trueColor = false) {
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
   // The order names the physical colors produced by the board's R, G and B signals.
   const [first, second, third] = channelShifts[order];
-  const stride = animated ? 2 : 3;
+  const rgb565 = animated && !trueColor;
+  const stride = rgb565 ? 2 : 3;
   const bytes = new Uint8Array(grid.pixels.length * stride);
   for (const [index, rgb] of grid.pixels.entries()) {
     const red = (rgb >> first) & 255;
     const green = (rgb >> second) & 255;
     const blue = (rgb >> third) & 255;
     const offset = index * stride;
-    if (animated) {
+    if (rgb565) {
       const value = ((red >> 3) << 11) | ((green >> 2) << 5) | (blue >> 3);
       bytes[offset] = value;
       bytes[offset + 1] = value >> 8;
@@ -41,6 +50,37 @@ export function packPixels(grid, animated, order = 'RGB') {
     }
   }
   return bytes;
+}
+
+function checkBrightness(brightness) {
+  if (!Number.isInteger(brightness) || brightness < minBrightness || brightness > maxBrightness) {
+    throw new Error('明るさを設定範囲内にしてください。');
+  }
+}
+
+// Asks whether the receiver stores 24-bit animations and brightness up to 255.
+async function supportsTrueColor(exchange, version) {
+  return exchange.ask('COLOR', line => {
+    if (line.startsWith(`${version} COLOR 24`)) return true;
+    if (line === `${version} ERROR COMMAND`) return false;
+    return undefined;
+  });
+}
+
+function checkLegacyBrightness(trueColor, brightness) {
+  if (!trueColor && brightness > legacyMaxBrightness) throw new Error(brightnessNeedsUpdate);
+}
+
+// An older receiver rejects brightness above 128 as an unknown command.
+async function withBrightness(brightness, version, send) {
+  try {
+    return await send();
+  } catch (error) {
+    if (brightness > legacyMaxBrightness && error.cause === `${version} ERROR COMMAND`) {
+      throw new Error(brightnessNeedsUpdate, { cause: error.cause });
+    }
+    throw error;
+  }
 }
 
 function checkError(line, version) {
@@ -129,6 +169,7 @@ export async function sendFrames(
   const animated = frames.length > 1;
   const version = animated ? 'LED64/2' : 'LED64/1';
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  checkBrightness(brightness);
   const exchange = await connect(link, version, signal);
   const beginSaving = () => {
     signal?.throwIfAborted();
@@ -140,7 +181,7 @@ export async function sendFrames(
     const crc = checksum(bytes);
     // The legacy receiver saves the still as soon as the full payload arrives.
     beginSaving();
-    await exchange(`FRAME ${crc} ${brightness} 0`, `OK ${crc}`, bytes);
+    await withBrightness(brightness, version, () => exchange(`FRAME ${crc} ${brightness} 0`, `OK ${crc}`, bytes));
     return;
   }
   if (frames.some(item => item.milliseconds < 50)) {
@@ -154,10 +195,13 @@ export async function sendFrames(
     }
   }
   signal?.throwIfAborted();
-  await exchange(`BEGIN ${frames.length} ${brightness} 0`, 'OPEN');
+  const trueColor = await supportsTrueColor(exchange, version);
+  checkLegacyBrightness(trueColor, brightness);
+  signal?.throwIfAborted();
+  await exchange(`BEGIN ${frames.length} ${brightness} 0${trueColor ? ' 24' : ''}`, 'OPEN');
   for (const [index, item] of frames.entries()) {
     signal?.throwIfAborted();
-    const bytes = packPixels(item.grid, true, order);
+    const bytes = packPixels(item.grid, true, order, trueColor);
     await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
     progress(index + 1, frames.length);
   }
@@ -289,6 +333,7 @@ export async function sendPreset(
       item.milliseconds > 60000)) {
     throw new Error('フレームの表示時間は1〜60000 msにしてください。');
   }
+  checkBrightness(brightness);
   const exchange = await openPresets(link, { signal });
   const beginSaving = () => {
     signal?.throwIfAborted();
@@ -299,14 +344,18 @@ export async function sendPreset(
     const bytes = packPixels(frames[0].grid, false, order);
     const crc = checksum(bytes);
     beginSaving();
-    await exchange(`STILL ${slot} ${crc} ${brightness} 0 ${hex}`, `OK ${slot} ${crc}`, bytes);
+    await withBrightness(brightness, 'LED64/4',
+      () => exchange(`STILL ${slot} ${crc} ${brightness} 0 ${hex}`, `OK ${slot} ${crc}`, bytes));
     progress(1, 1);
     return;
   }
-  await exchange(`BEGIN ${slot} ${frames.length} ${brightness} 0 ${hex}`, 'OPEN');
+  const trueColor = await supportsTrueColor(exchange, 'LED64/4');
+  checkLegacyBrightness(trueColor, brightness);
+  signal?.throwIfAborted();
+  await exchange(`BEGIN ${slot} ${frames.length} ${brightness} 0 ${hex}${trueColor ? ' 24' : ''}`, 'OPEN');
   for (const [index, item] of frames.entries()) {
     signal?.throwIfAborted();
-    const bytes = packPixels(item.grid, true, order);
+    const bytes = packPixels(item.grid, true, order, trueColor);
     await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
     progress(index + 1, frames.length);
   }
@@ -331,10 +380,11 @@ export function packMirrorPixels(grid, order = 'RGB') {
 
 export async function sendMirror(link, brightness, order, readFrame, signal, onReady) {
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  checkBrightness(brightness);
   const exchange = await connect(link, 'LED64/3');
   signal.throwIfAborted();
   try {
-    await exchange(`START ${brightness} 0`, 'OPEN');
+    await withBrightness(brightness, 'LED64/3', () => exchange(`START ${brightness} 0`, 'OPEN'));
     while (!signal.aborted) {
       const grid = readFrame();
       if (!grid) throw new Error('共有画面の映像を取得できませんでした。');

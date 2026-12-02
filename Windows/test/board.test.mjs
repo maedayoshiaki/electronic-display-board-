@@ -11,11 +11,12 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 // A LED64/4 board that parses a byte stream, so it works with whole packets and BLE chunks alike.
-function fakeBoard({ answer } = {}) {
+function fakeBoard({ answer, trueColor = false } = {}) {
   const board = { commands: [], replies: [], slots: Array(8).fill(null), active: 0, payloads: [] };
   let buffer = new Uint8Array();
   let waiting;
   let draft;
+  const frameBytes = () => (draft?.bits === 24 ? 12288 : 8192);
   const reply = line => board.replies.push(line);
   function handle(line, payload) {
     board.commands.push(line);
@@ -50,11 +51,15 @@ function fakeBoard({ answer } = {}) {
         board.payloads.push(payload);
         board.slots[Number(args[0]) - 1] = { slot: Number(args[0]), frames: 1, name: args[4] };
         return reply(`LED64/4 OK ${args[0]} ${args[1]}`);
+      case 'COLOR':
+        return reply(trueColor ? 'LED64/4 COLOR 24 12' : 'LED64/4 ERROR COMMAND');
       case 'BEGIN':
-        draft = { slot: Number(args[0]), count: Number(args[1]), name: args[4], frames: [] };
+        draft = {
+          slot: Number(args[0]), count: Number(args[1]), name: args[4], frames: [], bits: Number(args[5] ?? 16),
+        };
         return reply('LED64/4 OPEN');
       case 'FRAME':
-        assert.equal(payload.length, 8192);
+        assert.equal(payload.length, frameBytes());
         assert.equal(checksum(payload), args[1]);
         draft.frames.push(Number(args[0]));
         board.payloads.push(payload);
@@ -87,7 +92,7 @@ function fakeBoard({ answer } = {}) {
       const line = decoder.decode(buffer.slice(0, newline));
       buffer = buffer.slice(newline + 1);
       const [, command] = line.split(' ');
-      const size = { STILL: 12288, FRAME: 8192 }[command];
+      const size = { STILL: 12288, FRAME: frameBytes() }[command];
       if (size && line.startsWith('LED64/4 ')) waiting = { line, size };
       else handle(line);
     }
@@ -314,4 +319,18 @@ test('runs the preset and legacy protocols over a chunked BLE link with split no
   };
   await sendFrames(legacyLink, [frame(grid(64, 64))], 64, 'RGB');
   assert.equal(legacyBytes.length, 12288);
+});
+
+test('stores a 24-bit preset animation when the board accepts it', async () => {
+  const shade = grid(64, 64);
+  shade.pixels.fill(0x102030);
+  const board = fakeBoard({ trueColor: true });
+  await sendPreset(board.link, 2, '', [frame(shade, 100), frame(grid(64, 64), 100)], 255, 'RGB');
+  assert.ok(board.commands.includes('LED64/4 BEGIN 2 2 255 0 - 24'));
+  assert.deepEqual(board.payloads[0], packPixels(shade, true, 'RGB', true));
+  assert.deepEqual([...board.payloads[0].slice(0, 3)], [0x10, 0x20, 0x30]);
+  const legacy = fakeBoard();
+  await assert.rejects(
+    sendPreset(legacy.link, 2, '', [frame(shade, 100), frame(shade, 100)], 255, 'RGB'), /受信用プログラムを更新/,
+  );
 });

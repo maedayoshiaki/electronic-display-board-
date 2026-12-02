@@ -16,6 +16,7 @@ constexpr int kWidth = 64;
 constexpr int kHeight = 64;
 constexpr size_t kFrameBytes = kWidth * kHeight * 3;
 constexpr size_t kAnimationFrameBytes = kWidth * kHeight * 2;
+constexpr size_t kTrueColorFrameBytes = kWidth * kHeight * 3;
 constexpr size_t kLiveFrameBytes = kWidth * kHeight;
 constexpr size_t kAnimationHeaderBytes = 8;
 constexpr size_t kStillFileBytes = 2 + 4 + kFrameBytes;
@@ -23,6 +24,17 @@ constexpr unsigned int kMaxFrames = 96;
 constexpr unsigned int kMinFrameMilliseconds = 1;
 constexpr unsigned int kMaxFrameMilliseconds = 60000;
 constexpr unsigned long kPanelHandoffTimeoutMs = 100;
+// Brightness is the panel's 0-255 output enable level; 255 is 100 %.
+constexpr unsigned int kMinBrightness = 8;
+constexpr unsigned int kMaxBrightness = 255;
+// Bits per color that the panel scan shows. Input colors stay 8 bits per color, and the
+// extra bits keep dark shades apart after the library's CIE 1931 lightness correction.
+constexpr uint8_t kPanelColorDepthBits = 12;
+// Animation files store this in header byte 7: 0 for RGB565 frames, 1 for RGB888 frames.
+// LittleFS needs a few free blocks besides the file data while a draft is written.
+constexpr size_t kStorageMarginBytes = 16 * 1024;
+constexpr uint8_t kRgb565 = 0;
+constexpr uint8_t kRgb888 = 1;
 constexpr char kFramePath[] = "/led64-v1.bin";
 constexpr char kTemporaryPath[] = "/led64-v1.tmp";
 constexpr char kAnimationPath[] = "/scene.bin";
@@ -93,6 +105,7 @@ size_t draftNameLength = 0;
 unsigned int draftFrames = 0;
 unsigned int writtenFrames = 0;
 unsigned int frameDuration = 0;
+size_t draftFrameBytes = kAnimationFrameBytes;
 unsigned long draftActivity = 0;
 int pendingSlot = 0;
 unsigned int pendingBrightness = 64;
@@ -101,6 +114,7 @@ File playing;
 unsigned int playingFrames = 0;
 unsigned int playingIndex = 0;
 bool playingSwap = false;
+uint8_t playingFormat = kRgb565;
 int64_t nextFrameTimeUs = 0;
 unsigned int preparedFrameMilliseconds = 0;
 int64_t cycleStartedUs = 0;
@@ -125,6 +139,17 @@ StreamBufferHandle_t bleReceived = nullptr;
 volatile bool bleConnected = false;
 volatile bool bleDisconnected = false;
 volatile uint16_t bleConnection = 0;
+
+bool validBrightness(unsigned int level) { return level >= kMinBrightness && level <= kMaxBrightness; }
+
+// BEGIN may end with the color bits of the frames: 16 for RGB565 (the default) or 24 for RGB888.
+bool animationFormat(unsigned int bits, uint8_t& format) {
+  if (bits != 16 && bits != 24) return false;
+  format = bits == 24 ? kRgb888 : kRgb565;
+  return true;
+}
+
+size_t animationFrameBytes(uint8_t format) { return format == kRgb888 ? kTrueColorFrameBytes : kAnimationFrameBytes; }
 
 uint32_t checksum(const uint8_t* bytes, size_t count) {
   uint32_t crc = 0xFFFFFFFF;
@@ -203,7 +228,7 @@ bool readStill(fs::FS& storage, const char* path, uint8_t stored[2], uint32_t& s
          file.read(stored, 2) == 2 &&
          file.read(reinterpret_cast<uint8_t*>(&savedCRC), sizeof(savedCRC)) == sizeof(savedCRC) &&
          file.read(frame, sizeof(frame)) == sizeof(frame) &&
-         stored[0] >= 8 && stored[0] <= 128 && stored[1] <= 1 &&
+         validBrightness(stored[0]) && stored[1] <= 1 &&
          checksum(frame, sizeof(frame)) == savedCRC;
 }
 
@@ -248,16 +273,24 @@ bool prepareNextFrame() {
 
   // Read a few rows at a time so playback does not need a whole-frame buffer in RAM.
   constexpr int kRowsPerRead = 4;
-  uint8_t rows[kWidth * kRowsPerRead * 2];
+  uint8_t rows[kWidth * kRowsPerRead * 3];
+  const size_t pixelBytes = playingFormat == kRgb888 ? 3 : 2;
+  const size_t readBytes = kWidth * kRowsPerRead * pixelBytes;
   for (int top = 0; top < kHeight; top += kRowsPerRead) {
-    if (playing.read(rows, sizeof(rows)) != sizeof(rows)) return false;
+    if (playing.read(rows, readBytes) != readBytes) return false;
     size_t offset = 0;
     for (int y = top; y < top + kRowsPerRead; ++y) {
       for (int x = 0; x < kWidth; ++x) {
-        const uint16_t pixel = rows[offset] | (rows[offset + 1] << 8);
-        offset += 2;
         uint8_t red, green, blue;
-        MatrixPanel_I2S_DMA::color565to888(pixel, red, green, blue);
+        if (playingFormat == kRgb888) {
+          red = rows[offset];
+          green = rows[offset + 1];
+          blue = rows[offset + 2];
+        } else {
+          const uint16_t pixel = rows[offset] | (rows[offset + 1] << 8);
+          MatrixPanel_I2S_DMA::color565to888(pixel, red, green, blue);
+        }
+        offset += pixelBytes;
         matrix->drawPixelRGB888(x, y, red, playingSwap ? blue : green, playingSwap ? green : blue);
       }
     }
@@ -297,13 +330,15 @@ bool playAnimation(fs::FS& storage, const char* path) {
   uint8_t header[kAnimationHeaderBytes];
   if (!playing || playing.read(header, sizeof(header)) != sizeof(header) ||
       memcmp(header, kAnimationMagic, sizeof(kAnimationMagic)) != 0 ||
-      header[4] < 2 || header[4] > kMaxFrames || header[5] < 8 || header[5] > 128 || header[6] > 1 ||
-      playing.size() != sizeof(header) + header[4] * (kAnimationFrameBytes + 2)) {
+      header[4] < 2 || header[4] > kMaxFrames || !validBrightness(header[5]) || header[6] > 1 ||
+      header[7] > kRgb888 ||
+      playing.size() != sizeof(header) + header[4] * (animationFrameBytes(header[7]) + 2)) {
     playing.close();
     return false;
   }
-  // Playback reads 512 bytes at a time, so a small stdio buffer leaves more heap for Bluetooth.
-  playing.setBufferSize(512);
+  playingFormat = header[7];
+  // Playback reads 4 rows at a time, so a small stdio buffer leaves more heap for Bluetooth.
+  playing.setBufferSize(kWidth * 4 * (playingFormat == kRgb888 ? 3 : 2));
   playingFrames = header[4];
   playingIndex = 0;
   playingSwap = header[6];
@@ -501,7 +536,7 @@ void handleLiveCommand(Source source) {
   unsigned long crc;
   char extra;
   if (sscanf(command, "LED64/3 START %u %u %c", &requestedBrightness, &requestedSwap, &extra) == 2 &&
-      requestedBrightness >= 8 && requestedBrightness <= 128 && requestedSwap <= 1) {
+      validBrightness(requestedBrightness) && requestedSwap <= 1) {
     discardDraft();
     playing.close();
     matrix->setBrightness8(requestedBrightness);
@@ -575,6 +610,19 @@ bool handleDraftCommand(const char* version) {
   return true;
 }
 
+// A new animation is written beside the saved one, so the old display stays until COMMIT.
+// Two long 24-bit animations do not fit in the animation partition, so the saved one is
+// removed first when needed. The board then shows the saved still until the new one is committed.
+void makeRoomForAnimation(unsigned int count, size_t frameBytes) {
+  const size_t needed = kAnimationHeaderBytes + count * (frameBytes + 2) + kStorageMarginBytes;
+  const size_t used = animationStorage.usedBytes();
+  const size_t total = animationStorage.totalBytes();
+  if (used + needed <= total || !animationStorage.exists(kAnimationPath)) return;
+  if (activeView == kNormalView) playing.close();
+  animationStorage.remove(kAnimationPath);
+  if (activeView == kNormalView) showNormal();
+}
+
 void handleAnimationCommand() {
   if (strcmp(command, "LED64/2 PING") == 0) {
     if (!panelReady) reply("LED64/2 ERROR PANEL");
@@ -595,6 +643,10 @@ void handleAnimationCommand() {
     reply("LED64/2 TIMING %u %u", kMinFrameMilliseconds, kMaxFrameMilliseconds);
     return;
   }
+  if (strcmp(command, "LED64/2 COLOR") == 0) {
+    reply("LED64/2 COLOR 24 %u", kPanelColorDepthBits);
+    return;
+  }
   if (strcmp(command, "LED64/2 PERIOD") == 0) {
     if (playing && lastCycleUs > 0) {
       reply("LED64/2 PERIOD %u %lld", lastCycleRequestedMs, static_cast<long long>(lastCycleUs));
@@ -604,22 +656,26 @@ void handleAnimationCommand() {
     return;
   }
 
-  unsigned int count, requestedBrightness, requestedSwap;
+  unsigned int count, requestedBrightness, requestedSwap, bits = 16;
+  uint8_t format = kRgb565;
   char extra;
-  if (sscanf(command, "LED64/2 BEGIN %u %u %u %c", &count, &requestedBrightness, &requestedSwap, &extra) == 3 &&
-      count >= 2 && count <= kMaxFrames && requestedBrightness >= 8 && requestedBrightness <= 128 &&
-      requestedSwap <= 1) {
+  const int fields =
+      sscanf(command, "LED64/2 BEGIN %u %u %u %u %c", &count, &requestedBrightness, &requestedSwap, &bits, &extra);
+  if ((fields == 3 || fields == 4) && animationFormat(bits, format) && count >= 2 && count <= kMaxFrames &&
+      validBrightness(requestedBrightness) && requestedSwap <= 1) {
     discardDraft();
+    makeRoomForAnimation(count, animationFrameBytes(format));
     draft = animationStorage.open(kAnimationTemp, FILE_WRITE);
     const uint8_t header[] = {'L', 'E', 'D', '2', static_cast<uint8_t>(count),
                               static_cast<uint8_t>(requestedBrightness),
-                              static_cast<uint8_t>(requestedSwap), 0};
+                              static_cast<uint8_t>(requestedSwap), format};
     if (!draft || draft.write(header, sizeof(header)) != sizeof(header)) {
       discardDraft();
       reply("LED64/2 ERROR STORAGE");
       return;
     }
     draftSource = replySource;
+    draftFrameBytes = animationFrameBytes(format);
     draftFrames = count;
     writtenFrames = 0;
     draftActivity = millis();
@@ -647,10 +703,14 @@ void handlePresetCommand() {
 
   int slot = 0;
   unsigned long crc = 0;
-  unsigned int count, requestedBrightness, requestedSwap;
+  unsigned int count, requestedBrightness, requestedSwap, bits = 16;
+  uint8_t format = kRgb565;
   char name[kMaxNameBytes * 2 + 8];
   char extra;
-  if (strcmp(command, "LED64/4 LIST") == 0) {
+  int fields = 0;
+  if (strcmp(command, "LED64/4 COLOR") == 0) {
+    reply("LED64/4 COLOR 24 %u", kPanelColorDepthBits);
+  } else if (strcmp(command, "LED64/4 LIST") == 0) {
     int filled = 0;
     for (int index = 1; index <= kPresetCount; ++index) {
       bool animated = false;
@@ -699,7 +759,7 @@ void handlePresetCommand() {
       return;
     }
     discardDraft();
-    if (requestedBrightness < 8 || requestedBrightness > 128 || requestedSwap > 1 ||
+    if (!validBrightness(requestedBrightness) || requestedSwap > 1 ||
         !decodeHex(name, draftName, sizeof(draftName), draftNameLength)) {
       reply("LED64/4 ERROR COMMAND");
       return;
@@ -708,15 +768,16 @@ void handlePresetCommand() {
     pendingBrightness = requestedBrightness;
     pendingSwap = requestedSwap;
     beginReception(Reception::presetStill, static_cast<uint32_t>(crc), replySource);
-  } else if (sscanf(command, "LED64/4 BEGIN %d %u %u %u %100s %c", &slot, &count, &requestedBrightness,
-                    &requestedSwap, name, &extra) == 5) {
+  } else if ((fields = sscanf(command, "LED64/4 BEGIN %d %u %u %u %100s %u %c", &slot, &count,
+                               &requestedBrightness, &requestedSwap, name, &bits, &extra)) == 5 ||
+             fields == 6) {
     if (!validSlot(slot)) {
       reply("LED64/4 ERROR SLOT");
       return;
     }
     discardDraft();
-    if (count < 2 || count > kMaxFrames || requestedBrightness < 8 || requestedBrightness > 128 ||
-        requestedSwap > 1 || !decodeHex(name, draftName, sizeof(draftName), draftNameLength)) {
+    if (count < 2 || count > kMaxFrames || !validBrightness(requestedBrightness) || requestedSwap > 1 ||
+        !animationFormat(bits, format) || !decodeHex(name, draftName, sizeof(draftName), draftNameLength)) {
       reply("LED64/4 ERROR COMMAND");
       return;
     }
@@ -726,13 +787,14 @@ void handlePresetCommand() {
     draft = presetStorage.open(temporary, FILE_WRITE);
     const uint8_t header[] = {'L', 'E', 'D', '2', static_cast<uint8_t>(count),
                               static_cast<uint8_t>(requestedBrightness),
-                              static_cast<uint8_t>(requestedSwap), 0};
+                              static_cast<uint8_t>(requestedSwap), format};
     if (!draft || draft.write(header, sizeof(header)) != sizeof(header)) {
       discardDraft();
       reply("LED64/4 ERROR STORAGE");
       return;
     }
     draftSource = replySource;
+    draftFrameBytes = animationFrameBytes(format);
     draftFrames = count;
     writtenFrames = 0;
     draftActivity = millis();
@@ -784,7 +846,7 @@ void handleCommand(Source source) {
   char extra;
   if (!panelReady || !storageReady ||
       sscanf(command, "LED64/1 FRAME %8lx %u %u %c", &crc, &requestedBrightness, &requestedSwap, &extra) != 3 ||
-      requestedBrightness < 8 || requestedBrightness > 128 || requestedSwap > 1) {
+      !validBrightness(requestedBrightness) || requestedSwap > 1) {
     reply("LED64/1 ERROR COMMAND");
     return;
   }
@@ -844,14 +906,14 @@ void finishPresetStill() {
 void finishAnimationFrame() {
   receiving = Reception::none;
   const char* version = draftVersion();
-  if (checksum(frame, kAnimationFrameBytes) != expectedCRC) {
+  if (checksum(frame, draftFrameBytes) != expectedCRC) {
     discardDraft();
     reply("%s ERROR CHECKSUM", version);
     return;
   }
   const uint8_t duration[] = {static_cast<uint8_t>(frameDuration), static_cast<uint8_t>(frameDuration >> 8)};
   if (draft.write(duration, sizeof(duration)) != sizeof(duration) ||
-      draft.write(frame, kAnimationFrameBytes) != kAnimationFrameBytes) {
+      draft.write(frame, draftFrameBytes) != draftFrameBytes) {
     discardDraft();
     reply("%s ERROR STORAGE", version);
     return;
@@ -910,7 +972,7 @@ void receiveByte(Source source, Input& input, uint8_t byte) {
     replySource = source;
     if (receiving == Reception::still && received == sizeof(frame)) finishFrame();
     else if (receiving == Reception::presetStill && received == sizeof(frame)) finishPresetStill();
-    else if (receiving == Reception::animation && received == kAnimationFrameBytes) finishAnimationFrame();
+    else if (receiving == Reception::animation && received == draftFrameBytes) finishAnimationFrame();
     else if (receiving == Reception::live && received == livePacketBytes) finishLiveFrame();
   } else if (byte == '\n') {
     if (!input.discard) {
@@ -1006,6 +1068,7 @@ void setup() {
   config.gpio.e = 32;
   config.double_buff = true;
   config.driver = HUB75_I2S_CFG::FM6124;
+  config.setPixelColorDepthBits(kPanelColorDepthBits);
   matrix = new MatrixPanel_I2S_DMA(config);
   panelReady = matrix->begin() && waitForPanelScan(0);
 

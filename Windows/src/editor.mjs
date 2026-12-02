@@ -461,21 +461,43 @@ for (const swatch of document.querySelectorAll('[data-color]')) {
 }
 $('center-text').onclick = () => addText(true);
 $('place-text').onclick = () => addText(false);
-$('scroll-text').onclick = () => {
-  const { width, height } = current().grid;
-  const value = Number($('text-size').value);
-  const size = validInteger(value, 4, 96) ? value : 20;
+// The last scrolling text, so moving the speed slider can rebuild it while it is still unedited.
+let scrolled;
+function scrollText(settings) {
+  const speed = Number($('scroll-speed').value);
   const frames = scrollingText(
-    $('words').value, width, height, size, color, Number($('scroll-speed').value), $('scroll-direction').value,
+    settings.words, settings.width, settings.height, settings.size, settings.color, speed, settings.direction,
   );
   if (!frames) {
     report('流す文字を描画できませんでした。文字やサイズを調整してください。', true);
     return;
   }
   movieImport = undefined;
-  setState(frames, 0);
+  if (scrolled && state === scrolled.state) {
+    // Rebuilding at a new speed replaces the scroll without adding another undo step.
+    stopPreview();
+    stamp = undefined;
+    state = { frames, selected: 0 };
+  } else {
+    setState(frames, 0);
+  }
+  scrolled = { state, settings };
+  stopPreview();
   togglePreview();
-  report(`文字スクロールを ${frames.length} フレームで作成しました`);
+  report(`文字スクロールを ${frames.length} フレーム、毎秒${speed}ドットで作成しました`);
+}
+$('scroll-text').onclick = () => {
+  const { width, height } = current().grid;
+  const value = Number($('text-size').value);
+  const size = validInteger(value, 4, 96) ? value : 20;
+  scrolled = undefined;
+  scrollText({ words: $('words').value, width, height, size, color, direction: $('scroll-direction').value });
+};
+$('scroll-speed').oninput = () => {
+  $('scroll-speed-value').value = `${$('scroll-speed').value}ドット/秒`;
+};
+$('scroll-speed').onchange = () => {
+  if (scrolled && state === scrolled.state) scrollText(scrolled.settings);
 };
 $('preset').onclick = () => {
   $('words').value = '実験中';

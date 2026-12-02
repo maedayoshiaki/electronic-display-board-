@@ -116,6 +116,7 @@ test('sends 1 ms and 25 ms frames only after the receiver confirms the new timin
         const replies = {
           PING: 'READY 64 64 STILL',
           TIMING: fastReceiver ? 'TIMING 1 60000' : 'ERROR COMMAND',
+          COLOR: 'COLOR 24 12',
           BEGIN: 'OPEN',
           FRAME: `STORED ${sentDurations.length}`,
           COMMIT: 'OK 2',
@@ -127,7 +128,7 @@ test('sends 1 ms and 25 ms frames only after the receiver confirms the new timin
     if (fastReceiver) {
       await sendFrames(link, animation, 64, 'RGB');
       assert.deepEqual(sentDurations, [1, 25]);
-      assert.deepEqual(commands, ['PING', 'TIMING', 'BEGIN', 'FRAME', 'FRAME', 'COMMIT']);
+      assert.deepEqual(commands, ['PING', 'TIMING', 'COLOR', 'BEGIN', 'FRAME', 'FRAME', 'COMMIT']);
     } else {
       await assert.rejects(sendFrames(link, animation, 64, 'RGB'), /プログラムを更新/);
       assert.deepEqual(commands, ['PING', 'TIMING']);
@@ -148,14 +149,16 @@ test('stopping during a frame finishes its packet without committing the draft',
         assert.equal(packet.length - newline - 1, 8192);
         controller.abort();
       }
-      reply = 'LED64/2 ' + ({ PING: 'READY 64 64 PLAYING 2', BEGIN: 'OPEN', FRAME: 'STORED 1' }[command]);
+      reply = 'LED64/2 ' + ({
+        PING: 'READY 64 64 PLAYING 2', COLOR: 'ERROR COMMAND', BEGIN: 'OPEN', FRAME: 'STORED 1',
+      }[command]);
     },
     async readLine() { return reply; },
   };
   const animation = [frame(grid(64, 64)), frame(grid(64, 64))];
   const options = { signal: controller.signal, willCommit() { assert.fail('Saving began after cancellation'); } };
   await assert.rejects(sendFrames(link, animation, 64, 'RGB', undefined, options), { name: 'AbortError' });
-  assert.deepEqual(commands, ['PING', 'BEGIN', 'FRAME']);
+  assert.deepEqual(commands, ['PING', 'COLOR', 'BEGIN', 'FRAME']);
 });
 
 test('a still enters the saving phase immediately before sending its complete payload', async () => {
@@ -205,6 +208,7 @@ test('sends the legacy RGB frame and the RGB565 blink sequence accepted by the f
         let response;
         switch (command) {
           case 'PING': response = 'READY 64 64 STILL'; break;
+          case 'COLOR': response = 'ERROR COMMAND'; break;
           case 'BEGIN':
             assert.equal(first, '2');
             response = 'OPEN';
@@ -234,6 +238,57 @@ test('sends the legacy RGB frame and the RGB565 blink sequence accepted by the f
     assert.equal(count, frames.length);
     assert.equal(committed, animated);
   }
+});
+
+test('sends 24-bit animations and full brightness to a receiver that accepts them', async () => {
+  const shade = grid(64, 64);
+  shade.pixels[0] = 0x0a0b0c;
+  assert.deepEqual([...packPixels(shade, true, 'RGB', true).slice(0, 3)], [10, 11, 12]);
+  assert.deepEqual([...packPixels(shade, true, 'BGR', true).slice(0, 3)], [12, 11, 10]);
+  for (const trueColor of [true, false]) {
+    const commands = [];
+    const payloads = [];
+    let reply;
+    const link = {
+      async write(packet) {
+        const newline = packet.indexOf(10);
+        const line = new TextDecoder().decode(packet.slice(0, newline));
+        const command = line.split(' ')[1];
+        commands.push(line);
+        if (command === 'FRAME') payloads.push(packet.slice(newline + 1));
+        reply = 'LED64/2 ' + ({
+          PING: 'READY 64 64 STILL', COLOR: trueColor ? 'COLOR 24 12' : 'ERROR COMMAND', BEGIN: 'OPEN',
+          FRAME: `STORED ${payloads.length}`, COMMIT: 'OK 2',
+        }[command]);
+      },
+      async readLine() { return reply; },
+    };
+    const animation = [frame(shade, 100), frame(grid(64, 64), 100)];
+    if (trueColor) {
+      await sendFrames(link, animation, 255, 'RGB');
+      assert.ok(commands.includes('LED64/2 BEGIN 2 255 0 24'));
+      assert.deepEqual(payloads.map(bytes => bytes.length), [12288, 12288]);
+      assert.deepEqual(payloads[0], packPixels(shade, true, 'RGB', true));
+    } else {
+      await assert.rejects(sendFrames(link, animation, 255, 'RGB'), /受信用プログラムを更新/);
+      assert.deepEqual(commands, ['LED64/2 PING', 'LED64/2 COLOR']);
+    }
+  }
+  await assert.rejects(sendFrames({}, [frame(shade)], 256, 'RGB'), /明るさ/);
+  await assert.rejects(sendFrames({}, [frame(shade)], 7, 'RGB'), /明るさ/);
+});
+
+test('explains that an older receiver needs an update for brightness above 50 %', async () => {
+  let reply;
+  const link = {
+    async write(packet) {
+      const command = new TextDecoder().decode(packet.slice(0, packet.indexOf(10))).split(' ')[1];
+      reply = command === 'PING' ? 'LED64/1 READY 64 64 EMPTY' : 'LED64/1 ERROR COMMAND';
+    },
+    async readLine() { return reply; },
+  };
+  await assert.rejects(sendFrames(link, [frame(grid(64, 64))], 200, 'RGB'), /50%より上げる/);
+  await assert.rejects(sendFrames(link, [frame(grid(64, 64))], 100, 'RGB'), /制御基板の応答/);
 });
 
 test('corrects each physical channel order for both USB frame formats', () => {

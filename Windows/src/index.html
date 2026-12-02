@@ -63,12 +63,9 @@
             <option value="down">上から下</option>
           </select>
         </label>
-        <label class="field">流す速度
-          <select id="scroll-speed">
-            <option value="12">ゆっくり</option>
-            <option value="24" selected>標準</option>
-            <option value="40">速い</option>
-          </select>
+        <label class="field" title="1秒間に文字が進むドット数。文字を流したあとに動かすと作り直します">流す速度
+          <input id="scroll-speed" type="range" min="2" max="80" step="1" value="24">
+          <output id="scroll-speed-value" for="scroll-speed">24ドット/秒</output>
         </label>
         <button id="scroll-text" title="文字スクロールで全フレームを置き換える">文字を流す</button>
       </section>
@@ -138,7 +135,7 @@
   <dialog id="usb-dialog">
     <h2 id="usb-title">ESP32-LEDPROに書き込む</h2>
     <label><span id="device-label">USBポート</span> <select id="ports"></select></label>
-    <label class="field">明るさ <input id="brightness" type="range" min="8" max="128" value="64"> <output id="brightness-value">25%</output></label>
+    <label class="field">明るさ <input id="brightness" type="range" min="8" max="255" value="64"> <output id="brightness-value">25%</output></label>
     <label>パネルの色順
       <select id="color-order">
         <option value="RGB">赤・緑・青 (RGB)</option>

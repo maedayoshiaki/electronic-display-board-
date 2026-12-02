@@ -89,11 +89,12 @@ def main():
     parser = argparse.ArgumentParser(description="掲示板エディタのアニメーションをUSBで送信します。")
     parser.add_argument("project", type=Path, help="エディタもしくはPythonで作ったJSON")
     parser.add_argument("--port", required=True, help="例 /dev/cu.usbserial-120 または COM3")
-    parser.add_argument("--brightness", type=int, default=64, help="明るさ。既定は64")
+    parser.add_argument("--brightness", type=int, default=64,
+                        help="明るさ。8〜255（255が100%%）、既定は64。129以上は明るさ100%%に対応した受信用プログラムが要る")
     parser.add_argument("--color-order", choices=("RGB", "RBG", "GRB", "GBR", "BRG", "BGR"), default="RGB")
     args = parser.parse_args()
-    if not 8 <= args.brightness <= 128:
-        parser.error("--brightness は8〜128で指定してください。")
+    if not 8 <= args.brightness <= 255:
+        parser.error("--brightness は8〜255で指定してください。")
     try:
         frames = list(load_frames(args.project, args.color_order))
         with Serial(args.port, baudrate=115200, timeout=0.1, write_timeout=5) as connection:
