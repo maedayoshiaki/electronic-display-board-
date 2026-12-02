@@ -19,18 +19,27 @@ export function checksum(bytes) {
   return ((crc ^ 0xffffffff) >>> 0).toString(16).toUpperCase().padStart(8, '0');
 }
 
-export function packPixels(grid, animated, order = 'RGB') {
+// Brightness is the board's 0-255 level. Receivers before 24-bit animations accept up to 128 (50 %).
+export const minBrightness = 8;
+export const maxBrightness = 255;
+export const legacyMaxBrightness = 128;
+export const brightnessNeedsUpdate =
+  '明るさを50%より上げるには、ESP32-LEDPROの受信用プログラムを更新してください。';
+
+// Animated frames are RGB565 unless the receiver accepts 24-bit (RGB888) animations.
+export function packPixels(grid, animated, order = 'RGB', trueColor = false) {
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
   // The order names the physical colors produced by the board's R, G and B signals.
   const [first, second, third] = channelShifts[order];
-  const stride = animated ? 2 : 3;
+  const rgb565 = animated && !trueColor;
+  const stride = rgb565 ? 2 : 3;
   const bytes = new Uint8Array(grid.pixels.length * stride);
   for (const [index, rgb] of grid.pixels.entries()) {
     const red = (rgb >> first) & 255;
     const green = (rgb >> second) & 255;
     const blue = (rgb >> third) & 255;
     const offset = index * stride;
-    if (animated) {
+    if (rgb565) {
       const value = ((red >> 3) << 11) | ((green >> 2) << 5) | (blue >> 3);
       bytes[offset] = value;
       bytes[offset + 1] = value >> 8;
@@ -43,6 +52,65 @@ export function packPixels(grid, animated, order = 'RGB') {
   return bytes;
 }
 
+function checkBrightness(brightness) {
+  if (!Number.isInteger(brightness) || brightness < minBrightness || brightness > maxBrightness) {
+    throw new Error('明るさを設定範囲内にしてください。');
+  }
+}
+
+// Compresses an RGB888 frame into runs of a count (1-255) and one color. Returns the raw
+// frame when the runs would not be shorter, so the receiver can tell the two apart by size.
+export function compressFrame(bytes) {
+  const runs = new Uint8Array(bytes.length);
+  let size = 0;
+  for (let offset = 0; offset < bytes.length;) {
+    const [red, green, blue] = [bytes[offset], bytes[offset + 1], bytes[offset + 2]];
+    let count = 1;
+    while (count < 255 && offset + count * 3 < bytes.length && bytes[offset + count * 3] === red &&
+        bytes[offset + count * 3 + 1] === green && bytes[offset + count * 3 + 2] === blue) {
+      count++;
+    }
+    if (size + 4 >= bytes.length) return bytes;
+    runs.set([count, red, green, blue], size);
+    size += 4;
+    offset += count * 3;
+  }
+  return runs.slice(0, size);
+}
+
+// Asks whether the receiver stores 24-bit animations, brightness up to 255 and run-length frames.
+async function colorSupport(exchange, version) {
+  return exchange.ask('COLOR', line => {
+    if (line.startsWith(`${version} COLOR 24`)) return { trueColor: true, runLength: line.split(' ').includes('RLE') };
+    if (line === `${version} ERROR COMMAND`) return { trueColor: false, runLength: false };
+    return undefined;
+  });
+}
+
+// Packs one animation frame and names its FRAME command.
+function animationFrame(item, order, { trueColor, runLength }) {
+  const raw = packPixels(item.grid, true, order, trueColor);
+  const bytes = runLength ? compressFrame(raw) : raw;
+  const size = runLength ? ` ${bytes.length}` : '';
+  return { bytes, command: `FRAME ${item.milliseconds} ${checksum(bytes)}${size}` };
+}
+
+function checkLegacyBrightness(trueColor, brightness) {
+  if (!trueColor && brightness > legacyMaxBrightness) throw new Error(brightnessNeedsUpdate);
+}
+
+// An older receiver rejects brightness above 128 as an unknown command.
+async function withBrightness(brightness, version, send) {
+  try {
+    return await send();
+  } catch (error) {
+    if (brightness > legacyMaxBrightness && error.cause === `${version} ERROR COMMAND`) {
+      throw new Error(brightnessNeedsUpdate, { cause: error.cause });
+    }
+    throw error;
+  }
+}
+
 function checkError(line, version) {
   if (!line?.startsWith(`${version} ERROR `)) return;
   const errors = {
@@ -53,6 +121,7 @@ function checkError(line, version) {
     SLOT: 'プリセットの番号が正しくありません。',
     EMPTY: 'そのプリセットは空です。',
     BUSY: '別の接続で転送中です。',
+    FRAME: '基板が圧縮したフレームを読み取れませんでした。もう一度書き込んでください。',
     LIVE: '画面ミラーリング中のため操作できません。ミラーリングを止めてください。',
   };
   throw new Error(errors[line.split(' ').at(-1)] ?? `制御基板の応答: ${line}`, { cause: line });
@@ -129,6 +198,7 @@ export async function sendFrames(
   const animated = frames.length > 1;
   const version = animated ? 'LED64/2' : 'LED64/1';
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  checkBrightness(brightness);
   const exchange = await connect(link, version, signal);
   const beginSaving = () => {
     signal?.throwIfAborted();
@@ -140,7 +210,7 @@ export async function sendFrames(
     const crc = checksum(bytes);
     // The legacy receiver saves the still as soon as the full payload arrives.
     beginSaving();
-    await exchange(`FRAME ${crc} ${brightness} 0`, `OK ${crc}`, bytes);
+    await withBrightness(brightness, version, () => exchange(`FRAME ${crc} ${brightness} 0`, `OK ${crc}`, bytes));
     return;
   }
   if (frames.some(item => item.milliseconds < 50)) {
@@ -154,11 +224,14 @@ export async function sendFrames(
     }
   }
   signal?.throwIfAborted();
-  await exchange(`BEGIN ${frames.length} ${brightness} 0`, 'OPEN');
+  const support = await colorSupport(exchange, version);
+  checkLegacyBrightness(support.trueColor, brightness);
+  signal?.throwIfAborted();
+  await exchange(`BEGIN ${frames.length} ${brightness} 0${support.trueColor ? ' 24' : ''}`, 'OPEN');
   for (const [index, item] of frames.entries()) {
     signal?.throwIfAborted();
-    const bytes = packPixels(item.grid, true, order);
-    await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
+    const { bytes, command } = animationFrame(item, order, support);
+    await exchange(command, `STORED ${index + 1}`, bytes);
     progress(index + 1, frames.length);
   }
   beginSaving();
@@ -289,6 +362,7 @@ export async function sendPreset(
       item.milliseconds > 60000)) {
     throw new Error('フレームの表示時間は1〜60000 msにしてください。');
   }
+  checkBrightness(brightness);
   const exchange = await openPresets(link, { signal });
   const beginSaving = () => {
     signal?.throwIfAborted();
@@ -299,15 +373,19 @@ export async function sendPreset(
     const bytes = packPixels(frames[0].grid, false, order);
     const crc = checksum(bytes);
     beginSaving();
-    await exchange(`STILL ${slot} ${crc} ${brightness} 0 ${hex}`, `OK ${slot} ${crc}`, bytes);
+    await withBrightness(brightness, 'LED64/4',
+      () => exchange(`STILL ${slot} ${crc} ${brightness} 0 ${hex}`, `OK ${slot} ${crc}`, bytes));
     progress(1, 1);
     return;
   }
-  await exchange(`BEGIN ${slot} ${frames.length} ${brightness} 0 ${hex}`, 'OPEN');
+  const support = await colorSupport(exchange, 'LED64/4');
+  checkLegacyBrightness(support.trueColor, brightness);
+  signal?.throwIfAborted();
+  await exchange(`BEGIN ${slot} ${frames.length} ${brightness} 0 ${hex}${support.trueColor ? ' 24' : ''}`, 'OPEN');
   for (const [index, item] of frames.entries()) {
     signal?.throwIfAborted();
-    const bytes = packPixels(item.grid, true, order);
-    await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
+    const { bytes, command } = animationFrame(item, order, support);
+    await exchange(command, `STORED ${index + 1}`, bytes);
     progress(index + 1, frames.length);
   }
   beginSaving();
@@ -329,23 +407,36 @@ export function packMirrorPixels(grid, order = 'RGB') {
   return encoded.length < pixels.length ? Uint8Array.from(encoded) : pixels;
 }
 
-export async function sendMirror(link, brightness, order, readFrame, signal, onReady) {
+// The screen capture runs at 8-10 frames per second, so a frame starts at most every 100 ms.
+export const mirrorFrameMilliseconds = 100;
+
+// Milliseconds to wait before the next mirrored frame when the last one started at `startedAt`.
+export function mirrorDelay(startedAt, now) {
+  return Math.max(0, mirrorFrameMilliseconds - (now - startedAt));
+}
+
+// Streams the shared screen until `signal` aborts. `onShown` gets the time of each shown frame.
+export async function sendMirror(link, brightness, order, readFrame, signal, onReady, onShown = () => {}) {
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  checkBrightness(brightness);
   const exchange = await connect(link, 'LED64/3');
   signal.throwIfAborted();
   try {
-    await exchange(`START ${brightness} 0`, 'OPEN');
+    await withBrightness(brightness, 'LED64/3', () => exchange(`START ${brightness} 0`, 'OPEN'));
     while (!signal.aborted) {
+      const startedAt = performance.now();
       const grid = readFrame();
       if (!grid) throw new Error('共有画面の映像を取得できませんでした。');
       const pixels = packMirrorPixels(grid, order);
       const crc = checksum(pixels);
       await exchange(`FRAME ${pixels.length} ${crc}`, `SHOWN ${crc}`, pixels);
+      onShown(performance.now());
       if (onReady) {
         onReady();
         onReady = undefined;
       }
-      if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 90));
+      const delay = mirrorDelay(startedAt, performance.now());
+      if (!signal.aborted && delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
     }
   } finally {
     await exchange('STOP', 'STOPPED').catch(() => {});

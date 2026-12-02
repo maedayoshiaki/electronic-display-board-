@@ -4,7 +4,9 @@ import {
   applyPixelEdits, decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, pixelRegion,
   resizeGrid, rgbTestFrame, scrollFrames, squareSelection, stampGrid,
 } from '../src/model.mjs';
-import { checksum, packMirrorPixels, packPixels, sendFrames, sendMirror } from '../src/serial.mjs';
+import {
+  checksum, compressFrame, mirrorDelay, packMirrorPixels, packPixels, sendFrames, sendMirror,
+} from '../src/serial.mjs';
 
 test('opens old static JSON and round-trips animations with Mac-compatible timing', () => {
   const still = grid(64, 64);
@@ -116,6 +118,7 @@ test('sends 1 ms and 25 ms frames only after the receiver confirms the new timin
         const replies = {
           PING: 'READY 64 64 STILL',
           TIMING: fastReceiver ? 'TIMING 1 60000' : 'ERROR COMMAND',
+          COLOR: 'COLOR 24 12 RLE',
           BEGIN: 'OPEN',
           FRAME: `STORED ${sentDurations.length}`,
           COMMIT: 'OK 2',
@@ -127,7 +130,7 @@ test('sends 1 ms and 25 ms frames only after the receiver confirms the new timin
     if (fastReceiver) {
       await sendFrames(link, animation, 64, 'RGB');
       assert.deepEqual(sentDurations, [1, 25]);
-      assert.deepEqual(commands, ['PING', 'TIMING', 'BEGIN', 'FRAME', 'FRAME', 'COMMIT']);
+      assert.deepEqual(commands, ['PING', 'TIMING', 'COLOR', 'BEGIN', 'FRAME', 'FRAME', 'COMMIT']);
     } else {
       await assert.rejects(sendFrames(link, animation, 64, 'RGB'), /プログラムを更新/);
       assert.deepEqual(commands, ['PING', 'TIMING']);
@@ -148,14 +151,16 @@ test('stopping during a frame finishes its packet without committing the draft',
         assert.equal(packet.length - newline - 1, 8192);
         controller.abort();
       }
-      reply = 'LED64/2 ' + ({ PING: 'READY 64 64 PLAYING 2', BEGIN: 'OPEN', FRAME: 'STORED 1' }[command]);
+      reply = 'LED64/2 ' + ({
+        PING: 'READY 64 64 PLAYING 2', COLOR: 'ERROR COMMAND', BEGIN: 'OPEN', FRAME: 'STORED 1',
+      }[command]);
     },
     async readLine() { return reply; },
   };
   const animation = [frame(grid(64, 64)), frame(grid(64, 64))];
   const options = { signal: controller.signal, willCommit() { assert.fail('Saving began after cancellation'); } };
   await assert.rejects(sendFrames(link, animation, 64, 'RGB', undefined, options), { name: 'AbortError' });
-  assert.deepEqual(commands, ['PING', 'BEGIN', 'FRAME']);
+  assert.deepEqual(commands, ['PING', 'COLOR', 'BEGIN', 'FRAME']);
 });
 
 test('a still enters the saving phase immediately before sending its complete payload', async () => {
@@ -205,6 +210,7 @@ test('sends the legacy RGB frame and the RGB565 blink sequence accepted by the f
         let response;
         switch (command) {
           case 'PING': response = 'READY 64 64 STILL'; break;
+          case 'COLOR': response = 'ERROR COMMAND'; break;
           case 'BEGIN':
             assert.equal(first, '2');
             response = 'OPEN';
@@ -236,6 +242,107 @@ test('sends the legacy RGB frame and the RGB565 blink sequence accepted by the f
   }
 });
 
+test('sends 24-bit animations and full brightness to a receiver that accepts them', async () => {
+  const shade = grid(64, 64);
+  shade.pixels[0] = 0x0a0b0c;
+  assert.deepEqual([...packPixels(shade, true, 'RGB', true).slice(0, 3)], [10, 11, 12]);
+  assert.deepEqual([...packPixels(shade, true, 'BGR', true).slice(0, 3)], [12, 11, 10]);
+  for (const trueColor of [true, false]) {
+    const commands = [];
+    const payloads = [];
+    let reply;
+    const link = {
+      async write(packet) {
+        const newline = packet.indexOf(10);
+        const line = new TextDecoder().decode(packet.slice(0, newline));
+        const command = line.split(' ')[1];
+        commands.push(line);
+        if (command === 'FRAME') payloads.push(packet.slice(newline + 1));
+        reply = 'LED64/2 ' + ({
+          PING: 'READY 64 64 STILL', COLOR: trueColor ? 'COLOR 24 12' : 'ERROR COMMAND', BEGIN: 'OPEN',
+          FRAME: `STORED ${payloads.length}`, COMMIT: 'OK 2',
+        }[command]);
+      },
+      async readLine() { return reply; },
+    };
+    const animation = [frame(shade, 100), frame(grid(64, 64), 100)];
+    if (trueColor) {
+      await sendFrames(link, animation, 255, 'RGB');
+      assert.ok(commands.includes('LED64/2 BEGIN 2 255 0 24'));
+      assert.deepEqual(payloads.map(bytes => bytes.length), [12288, 12288]);
+      assert.deepEqual(payloads[0], packPixels(shade, true, 'RGB', true));
+    } else {
+      await assert.rejects(sendFrames(link, animation, 255, 'RGB'), /受信用プログラムを更新/);
+      assert.deepEqual(commands, ['LED64/2 PING', 'LED64/2 COLOR']);
+    }
+  }
+  await assert.rejects(sendFrames({}, [frame(shade)], 256, 'RGB'), /明るさ/);
+  await assert.rejects(sendFrames({}, [frame(shade)], 7, 'RGB'), /明るさ/);
+});
+
+test('compresses RGB888 frames into runs and keeps busy frames raw', () => {
+  const blank = packPixels(grid(64, 64), true, 'RGB', true);
+  assert.deepEqual([...compressFrame(blank)], [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0,
+    255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0,
+    255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 16, 0, 0, 0]);
+  const text = grid(64, 64);
+  for (let x = 10; x < 20; x++) text.pixels[30 * 64 + x] = 0x123456;
+  text.pixels[63 * 64 + 63] = 0xfedcba;
+  const runs = compressFrame(packPixels(text, true, 'RGB', true));
+  const decoded = [];
+  for (let offset = 0; offset < runs.length; offset += 4) {
+    assert.ok(runs[offset] >= 1);
+    for (let count = 0; count < runs[offset]; count++) {
+      decoded.push((runs[offset + 1] << 16) | (runs[offset + 2] << 8) | runs[offset + 3]);
+    }
+  }
+  assert.deepEqual(decoded, text.pixels);
+  const noise = grid(64, 64);
+  noise.pixels = noise.pixels.map((_, index) => (index * 2654435761) & 0xffffff);
+  const raw = packPixels(noise, true, 'RGB', true);
+  assert.equal(compressFrame(raw), raw);
+});
+
+test('sends run-length frames with their size when the receiver reads them', async () => {
+  const commands = [];
+  const payloads = [];
+  let reply;
+  const link = {
+    async write(packet) {
+      const newline = packet.indexOf(10);
+      const line = new TextDecoder().decode(packet.slice(0, newline));
+      const command = line.split(' ')[1];
+      commands.push(line);
+      if (command === 'FRAME') payloads.push(packet.slice(newline + 1));
+      reply = 'LED64/2 ' + ({
+        PING: 'READY 64 64 STILL', COLOR: 'COLOR 24 12 RLE', BEGIN: 'OPEN',
+        FRAME: `STORED ${payloads.length}`, COMMIT: 'OK 2',
+      }[command]);
+    },
+    async readLine() { return reply; },
+  };
+  const noise = grid(64, 64);
+  noise.pixels = noise.pixels.map((_, index) => (index * 2654435761) & 0xffffff);
+  await sendFrames(link, [frame(grid(64, 64), 100), frame(noise, 100)], 64, 'RGB');
+  assert.equal(payloads[0].length, 68);
+  assert.equal(commands[3], `LED64/2 FRAME 100 ${checksum(payloads[0])} 68`);
+  assert.equal(payloads[1].length, 12288);
+  assert.equal(commands[4], `LED64/2 FRAME 100 ${checksum(payloads[1])} 12288`);
+});
+
+test('explains that an older receiver needs an update for brightness above 50 %', async () => {
+  let reply;
+  const link = {
+    async write(packet) {
+      const command = new TextDecoder().decode(packet.slice(0, packet.indexOf(10))).split(' ')[1];
+      reply = command === 'PING' ? 'LED64/1 READY 64 64 EMPTY' : 'LED64/1 ERROR COMMAND';
+    },
+    async readLine() { return reply; },
+  };
+  await assert.rejects(sendFrames(link, [frame(grid(64, 64))], 200, 'RGB'), /50%より上げる/);
+  await assert.rejects(sendFrames(link, [frame(grid(64, 64))], 100, 'RGB'), /制御基板の応答/);
+});
+
 test('corrects each physical channel order for both USB frame formats', () => {
   const desired = grid(3, 1);
   desired.pixels.splice(0, 3, 0xff0000, 0x00ff00, 0x0000ff);
@@ -263,6 +370,12 @@ test('creates a 64 × 64 color test with pure red, green and blue from the left'
   assert.equal(sample.height, 64);
   assert.deepEqual([10, 28, 50].map(x => sample.pixels[32 * 64 + x]), [0xff0000, 0x00ff00, 0x0000ff]);
   assert.equal(sample.pixels[32 * 64 + 22], 0);
+});
+
+test('starts mirrored frames every 100 ms and sends at once after a slow frame', () => {
+  assert.equal(mirrorDelay(1000, 1030), 70);
+  assert.equal(mirrorDelay(1000, 1100), 0);
+  assert.equal(mirrorDelay(1000, 1250), 0);
 });
 
 test('streams a packed screen frame and stops without saving to flash', async () => {
@@ -296,6 +409,9 @@ test('streams a packed screen frame and stops without saving to flash', async ()
     },
     async readLine() { return `LED64/3 ${reply}`; },
   };
-  await sendMirror(link, 64, 'RGB', () => screen, controller.signal, () => controller.abort());
+  const shown = [];
+  await sendMirror(link, 64, 'RGB', () => screen, controller.signal, () => controller.abort(), time => shown.push(time));
   assert.deepEqual(sequence, ['PING', 'START', 'FRAME', 'STOP']);
+  assert.equal(shown.length, 1);
+  assert.equal(typeof shown[0], 'number');
 });

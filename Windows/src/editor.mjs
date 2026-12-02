@@ -6,7 +6,7 @@ import { loadImage, loadMedia, paintGrid, readMirroredFrame, renderFace, scrolli
 import { readPresets, savePreset } from './presets.mjs';
 import { disconnectBoard, isConnected, requestBoard, withBluetooth } from './bluetooth.mjs';
 import {
-  deletePreset, fitName, listPresets, mirrorPanel, presetNameBytes, presetSlots, renamePreset, sendFrames,
+  deletePreset, fitName, listPresets, presetNameBytes, presetSlots, renamePreset, sendFrames, sendMirror,
   sendPreset, showPreset, withPort,
 } from './serial.mjs';
 
@@ -461,21 +461,43 @@ for (const swatch of document.querySelectorAll('[data-color]')) {
 }
 $('center-text').onclick = () => addText(true);
 $('place-text').onclick = () => addText(false);
-$('scroll-text').onclick = () => {
-  const { width, height } = current().grid;
-  const value = Number($('text-size').value);
-  const size = validInteger(value, 4, 96) ? value : 20;
+// The last scrolling text, so moving the speed slider can rebuild it while it is still unedited.
+let scrolled;
+function scrollText(settings) {
+  const speed = Number($('scroll-speed').value);
   const frames = scrollingText(
-    $('words').value, width, height, size, color, Number($('scroll-speed').value), $('scroll-direction').value,
+    settings.words, settings.width, settings.height, settings.size, settings.color, speed, settings.direction,
   );
   if (!frames) {
     report('流す文字を描画できませんでした。文字やサイズを調整してください。', true);
     return;
   }
   movieImport = undefined;
-  setState(frames, 0);
+  if (scrolled && state === scrolled.state) {
+    // Rebuilding at a new speed replaces the scroll without adding another undo step.
+    stopPreview();
+    stamp = undefined;
+    state = { frames, selected: 0 };
+  } else {
+    setState(frames, 0);
+  }
+  scrolled = { state, settings };
+  stopPreview();
   togglePreview();
-  report(`文字スクロールを ${frames.length} フレームで作成しました`);
+  report(`文字スクロールを ${frames.length} フレーム、毎秒${speed}ドットで作成しました`);
+}
+$('scroll-text').onclick = () => {
+  const { width, height } = current().grid;
+  const value = Number($('text-size').value);
+  const size = validInteger(value, 4, 96) ? value : 20;
+  scrolled = undefined;
+  scrollText({ words: $('words').value, width, height, size, color, direction: $('scroll-direction').value });
+};
+$('scroll-speed').oninput = () => {
+  $('scroll-speed-value').value = `${$('scroll-speed').value}ドット/秒`;
+};
+$('scroll-speed').onchange = () => {
+  if (scrolled && state === scrolled.state) scrollText(scrolled.settings);
 };
 $('preset').onclick = () => {
   $('words').value = '実験中';
@@ -1092,10 +1114,13 @@ $('mirror').onclick = async () => {
   mirrorControl = controller;
   updateActions(current().grid.width, current().grid.height);
   let stream;
+  let target;
   const video = document.createElement('video');
   video.muted = true;
+  const kind = transport;
   try {
-    const port = await navigator.serial.requestPort();
+    // The chooser's confirm button also asks for the screen to share (see confirm-usb).
+    target = await chooseTarget(kind, false);
     if (!captureRequest) return;
     stream = await captureRequest;
     controller.signal.throwIfAborted();
@@ -1106,16 +1131,31 @@ $('mirror').onclick = async () => {
     const region = await selectMirrorCrop(video, controller.signal);
     controller.signal.throwIfAborted();
     report('掲示板と接続中…');
-    await mirrorPanel(port, Number($('brightness').value), colorOrder.value,
+    const via = kind === 'usb' ? 'USB' : 'Bluetooth';
+    let since;
+    let shown = 0;
+    // Shows the frame rate the board confirmed, averaged over about two seconds.
+    const countFrame = now => {
+      since ??= now;
+      shown++;
+      if (now - since < 2000) return;
+      report(`画面を掲示板にミラーリング中（${via}、毎秒${(shown * 1000 / (now - since)).toFixed(1)}フレーム）`);
+      since = now;
+      shown = 0;
+    };
+    await target.run(link => sendMirror(link, Number($('brightness').value), colorOrder.value,
       () => readMirroredFrame(video, region), controller.signal, () => {
-        lastPanelPort = port;
-        report('画面を掲示板にミラーリング中');
-      });
+        report(`画面を掲示板にミラーリング中（${via}）`);
+      }, countFrame));
+    target.keep();
     report('画面ミラーリングを終了しました');
   } catch (error) {
     if (['NotFoundError', 'NotAllowedError', 'AbortError'].includes(error.name) || controller.signal.aborted) {
       report('画面ミラーリングを終了しました');
-    } else report(error.message, true);
+    } else {
+      target?.drop(error);
+      report(error.message, true);
+    }
   } finally {
     video.srcObject = null;
     if (stream) for (const track of stream.getTracks()) track.stop();

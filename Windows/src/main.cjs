@@ -236,6 +236,23 @@ async function start() {
       if (scrollingCount < 3 || document.querySelector('#preview').ariaPressed !== 'true') {
         throw new Error('Scrolling text did not start preview');
       }
+      const speed = document.querySelector('#scroll-speed');
+      const setSpeed = value => {
+        speed.value = value;
+        speed.dispatchEvent(new Event('input'));
+        speed.dispatchEvent(new Event('change'));
+      };
+      const normalDuration = document.querySelector('#duration').value;
+      setSpeed('80');
+      if (document.querySelector('#scroll-speed-value').value !== '80ドット/秒' ||
+          frames() >= scrollingCount || document.querySelector('#duration').value === normalDuration ||
+          document.querySelector('#preview').ariaPressed !== 'true') {
+        throw new Error('Speed slider did not rebuild the scrolling text');
+      }
+      setSpeed('24');
+      if (frames() !== scrollingCount || document.querySelector('#duration').value !== normalDuration) {
+        throw new Error('Speed slider did not restore the scrolling text');
+      }
       const register = document.querySelector('#register-preset');
       const waitUntil = async condition => {
         for (let attempt = 0; attempt < 100 && !condition(); attempt++) {
