@@ -58,13 +58,41 @@ function checkBrightness(brightness) {
   }
 }
 
-// Asks whether the receiver stores 24-bit animations and brightness up to 255.
-async function supportsTrueColor(exchange, version) {
+// Compresses an RGB888 frame into runs of a count (1-255) and one color. Returns the raw
+// frame when the runs would not be shorter, so the receiver can tell the two apart by size.
+export function compressFrame(bytes) {
+  const runs = new Uint8Array(bytes.length);
+  let size = 0;
+  for (let offset = 0; offset < bytes.length;) {
+    const [red, green, blue] = [bytes[offset], bytes[offset + 1], bytes[offset + 2]];
+    let count = 1;
+    while (count < 255 && offset + count * 3 < bytes.length && bytes[offset + count * 3] === red &&
+        bytes[offset + count * 3 + 1] === green && bytes[offset + count * 3 + 2] === blue) {
+      count++;
+    }
+    if (size + 4 >= bytes.length) return bytes;
+    runs.set([count, red, green, blue], size);
+    size += 4;
+    offset += count * 3;
+  }
+  return runs.slice(0, size);
+}
+
+// Asks whether the receiver stores 24-bit animations, brightness up to 255 and run-length frames.
+async function colorSupport(exchange, version) {
   return exchange.ask('COLOR', line => {
-    if (line.startsWith(`${version} COLOR 24`)) return true;
-    if (line === `${version} ERROR COMMAND`) return false;
+    if (line.startsWith(`${version} COLOR 24`)) return { trueColor: true, runLength: line.split(' ').includes('RLE') };
+    if (line === `${version} ERROR COMMAND`) return { trueColor: false, runLength: false };
     return undefined;
   });
+}
+
+// Packs one animation frame and names its FRAME command.
+function animationFrame(item, order, { trueColor, runLength }) {
+  const raw = packPixels(item.grid, true, order, trueColor);
+  const bytes = runLength ? compressFrame(raw) : raw;
+  const size = runLength ? ` ${bytes.length}` : '';
+  return { bytes, command: `FRAME ${item.milliseconds} ${checksum(bytes)}${size}` };
 }
 
 function checkLegacyBrightness(trueColor, brightness) {
@@ -93,6 +121,7 @@ function checkError(line, version) {
     SLOT: 'プリセットの番号が正しくありません。',
     EMPTY: 'そのプリセットは空です。',
     BUSY: '別の接続で転送中です。',
+    FRAME: '基板が圧縮したフレームを読み取れませんでした。もう一度書き込んでください。',
     LIVE: '画面ミラーリング中のため操作できません。ミラーリングを止めてください。',
   };
   throw new Error(errors[line.split(' ').at(-1)] ?? `制御基板の応答: ${line}`, { cause: line });
@@ -195,14 +224,14 @@ export async function sendFrames(
     }
   }
   signal?.throwIfAborted();
-  const trueColor = await supportsTrueColor(exchange, version);
-  checkLegacyBrightness(trueColor, brightness);
+  const support = await colorSupport(exchange, version);
+  checkLegacyBrightness(support.trueColor, brightness);
   signal?.throwIfAborted();
-  await exchange(`BEGIN ${frames.length} ${brightness} 0${trueColor ? ' 24' : ''}`, 'OPEN');
+  await exchange(`BEGIN ${frames.length} ${brightness} 0${support.trueColor ? ' 24' : ''}`, 'OPEN');
   for (const [index, item] of frames.entries()) {
     signal?.throwIfAborted();
-    const bytes = packPixels(item.grid, true, order, trueColor);
-    await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
+    const { bytes, command } = animationFrame(item, order, support);
+    await exchange(command, `STORED ${index + 1}`, bytes);
     progress(index + 1, frames.length);
   }
   beginSaving();
@@ -349,14 +378,14 @@ export async function sendPreset(
     progress(1, 1);
     return;
   }
-  const trueColor = await supportsTrueColor(exchange, 'LED64/4');
-  checkLegacyBrightness(trueColor, brightness);
+  const support = await colorSupport(exchange, 'LED64/4');
+  checkLegacyBrightness(support.trueColor, brightness);
   signal?.throwIfAborted();
-  await exchange(`BEGIN ${slot} ${frames.length} ${brightness} 0 ${hex}${trueColor ? ' 24' : ''}`, 'OPEN');
+  await exchange(`BEGIN ${slot} ${frames.length} ${brightness} 0 ${hex}${support.trueColor ? ' 24' : ''}`, 'OPEN');
   for (const [index, item] of frames.entries()) {
     signal?.throwIfAborted();
-    const bytes = packPixels(item.grid, true, order, trueColor);
-    await exchange(`FRAME ${item.milliseconds} ${checksum(bytes)}`, `STORED ${index + 1}`, bytes);
+    const { bytes, command } = animationFrame(item, order, support);
+    await exchange(command, `STORED ${index + 1}`, bytes);
     progress(index + 1, frames.length);
   }
   beginSaving();

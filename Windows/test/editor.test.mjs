@@ -4,7 +4,7 @@ import {
   applyPixelEdits, decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, pixelRegion,
   resizeGrid, rgbTestFrame, scrollFrames, squareSelection, stampGrid,
 } from '../src/model.mjs';
-import { checksum, packMirrorPixels, packPixels, sendFrames, sendMirror } from '../src/serial.mjs';
+import { checksum, compressFrame, packMirrorPixels, packPixels, sendFrames, sendMirror } from '../src/serial.mjs';
 
 test('opens old static JSON and round-trips animations with Mac-compatible timing', () => {
   const still = grid(64, 64);
@@ -116,7 +116,7 @@ test('sends 1 ms and 25 ms frames only after the receiver confirms the new timin
         const replies = {
           PING: 'READY 64 64 STILL',
           TIMING: fastReceiver ? 'TIMING 1 60000' : 'ERROR COMMAND',
-          COLOR: 'COLOR 24 12',
+          COLOR: 'COLOR 24 12 RLE',
           BEGIN: 'OPEN',
           FRAME: `STORED ${sentDurations.length}`,
           COMMIT: 'OK 2',
@@ -276,6 +276,56 @@ test('sends 24-bit animations and full brightness to a receiver that accepts the
   }
   await assert.rejects(sendFrames({}, [frame(shade)], 256, 'RGB'), /明るさ/);
   await assert.rejects(sendFrames({}, [frame(shade)], 7, 'RGB'), /明るさ/);
+});
+
+test('compresses RGB888 frames into runs and keeps busy frames raw', () => {
+  const blank = packPixels(grid(64, 64), true, 'RGB', true);
+  assert.deepEqual([...compressFrame(blank)], [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0,
+    255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0,
+    255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 16, 0, 0, 0]);
+  const text = grid(64, 64);
+  for (let x = 10; x < 20; x++) text.pixels[30 * 64 + x] = 0x123456;
+  text.pixels[63 * 64 + 63] = 0xfedcba;
+  const runs = compressFrame(packPixels(text, true, 'RGB', true));
+  const decoded = [];
+  for (let offset = 0; offset < runs.length; offset += 4) {
+    assert.ok(runs[offset] >= 1);
+    for (let count = 0; count < runs[offset]; count++) {
+      decoded.push((runs[offset + 1] << 16) | (runs[offset + 2] << 8) | runs[offset + 3]);
+    }
+  }
+  assert.deepEqual(decoded, text.pixels);
+  const noise = grid(64, 64);
+  noise.pixels = noise.pixels.map((_, index) => (index * 2654435761) & 0xffffff);
+  const raw = packPixels(noise, true, 'RGB', true);
+  assert.equal(compressFrame(raw), raw);
+});
+
+test('sends run-length frames with their size when the receiver reads them', async () => {
+  const commands = [];
+  const payloads = [];
+  let reply;
+  const link = {
+    async write(packet) {
+      const newline = packet.indexOf(10);
+      const line = new TextDecoder().decode(packet.slice(0, newline));
+      const command = line.split(' ')[1];
+      commands.push(line);
+      if (command === 'FRAME') payloads.push(packet.slice(newline + 1));
+      reply = 'LED64/2 ' + ({
+        PING: 'READY 64 64 STILL', COLOR: 'COLOR 24 12 RLE', BEGIN: 'OPEN',
+        FRAME: `STORED ${payloads.length}`, COMMIT: 'OK 2',
+      }[command]);
+    },
+    async readLine() { return reply; },
+  };
+  const noise = grid(64, 64);
+  noise.pixels = noise.pixels.map((_, index) => (index * 2654435761) & 0xffffff);
+  await sendFrames(link, [frame(grid(64, 64), 100), frame(noise, 100)], 64, 'RGB');
+  assert.equal(payloads[0].length, 68);
+  assert.equal(commands[3], `LED64/2 FRAME 100 ${checksum(payloads[0])} 68`);
+  assert.equal(payloads[1].length, 12288);
+  assert.equal(commands[4], `LED64/2 FRAME 100 ${checksum(payloads[1])} 12288`);
 });
 
 test('explains that an older receiver needs an update for brightness above 50 %', async () => {
