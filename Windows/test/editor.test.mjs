@@ -4,7 +4,9 @@ import {
   applyPixelEdits, decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid, pixelRegion,
   resizeGrid, rgbTestFrame, scrollFrames, squareSelection, stampGrid,
 } from '../src/model.mjs';
-import { checksum, compressFrame, packMirrorPixels, packPixels, sendFrames, sendMirror } from '../src/serial.mjs';
+import {
+  checksum, compressFrame, mirrorDelay, packMirrorPixels, packPixels, sendFrames, sendMirror,
+} from '../src/serial.mjs';
 
 test('opens old static JSON and round-trips animations with Mac-compatible timing', () => {
   const still = grid(64, 64);
@@ -368,6 +370,12 @@ test('creates a 64 × 64 color test with pure red, green and blue from the left'
   assert.equal(sample.height, 64);
   assert.deepEqual([10, 28, 50].map(x => sample.pixels[32 * 64 + x]), [0xff0000, 0x00ff00, 0x0000ff]);
   assert.equal(sample.pixels[32 * 64 + 22], 0);
+});
+
+test('starts mirrored frames every 100 ms and sends at once after a slow frame', () => {
+  assert.equal(mirrorDelay(1000, 1030), 70);
+  assert.equal(mirrorDelay(1000, 1100), 0);
+  assert.equal(mirrorDelay(1000, 1250), 0);
 });
 
 test('streams a packed screen frame and stops without saving to flash', async () => {

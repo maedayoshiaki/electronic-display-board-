@@ -407,6 +407,14 @@ export function packMirrorPixels(grid, order = 'RGB') {
   return encoded.length < pixels.length ? Uint8Array.from(encoded) : pixels;
 }
 
+// The screen capture runs at 8-10 frames per second, so a frame starts at most every 100 ms.
+export const mirrorFrameMilliseconds = 100;
+
+// Milliseconds to wait before the next mirrored frame when the last one started at `startedAt`.
+export function mirrorDelay(startedAt, now) {
+  return Math.max(0, mirrorFrameMilliseconds - (now - startedAt));
+}
+
 // Streams the shared screen until `signal` aborts. `onShown` gets the time of each shown frame.
 export async function sendMirror(link, brightness, order, readFrame, signal, onReady, onShown = () => {}) {
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
@@ -416,6 +424,7 @@ export async function sendMirror(link, brightness, order, readFrame, signal, onR
   try {
     await withBrightness(brightness, 'LED64/3', () => exchange(`START ${brightness} 0`, 'OPEN'));
     while (!signal.aborted) {
+      const startedAt = performance.now();
       const grid = readFrame();
       if (!grid) throw new Error('共有画面の映像を取得できませんでした。');
       const pixels = packMirrorPixels(grid, order);
@@ -426,7 +435,8 @@ export async function sendMirror(link, brightness, order, readFrame, signal, onR
         onReady();
         onReady = undefined;
       }
-      if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 90));
+      const delay = mirrorDelay(startedAt, performance.now());
+      if (!signal.aborted && delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
     }
   } finally {
     await exchange('STOP', 'STOPPED').catch(() => {});
