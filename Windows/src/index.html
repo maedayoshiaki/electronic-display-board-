@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src blob:">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src blob:; font-src 'self'">
   <title>電光掲示板エディタ</title>
   <link rel="stylesheet" href="style.css">
   <script type="module" src="editor.mjs"></script>
@@ -50,7 +50,15 @@
         <h2>文字</h2>
         <label class="hidden-label" for="words">表示する文字列</label>
         <textarea id="words" maxlength="256" rows="3">実験中</textarea>
-        <label class="field">文字サイズ <input id="text-size" type="number" min="4" max="96" value="20"> px</label>
+        <label class="field">フォント
+          <select id="text-font" title="自動では、1行の文字はDotGothic16、複数行と流す文字はPixelMplus12で描きます">
+            <option value="auto">自動</option>
+            <option value="dot16">DotGothic16（16ドット）</option>
+            <option value="dot12">PixelMplus12（12ドット）</option>
+            <option value="outline">游ゴシック（なめらか）</option>
+          </select>
+        </label>
+        <label class="field" title="ドットのフォントは、16ドットや12ドットの整数倍のうち、この大きさ以下でいちばん大きいもので描きます">文字サイズ <input id="text-size" type="number" min="4" max="96" value="20"> px</label>
         <div class="row">
           <button id="center-text">中央に置換</button>
           <button id="place-text">位置を指定</button>
