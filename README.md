@@ -15,6 +15,15 @@ MicroFan ESP32-LEDPROとP3の64×64ドットのRGBパネル1枚用のWindows・M
 
 文字欄ではEnterで改行できます。「中央に置換」または「位置を指定」で複数行をまとめて配置します。
 
+Windows版の「フォント」では、LEDの1ドットに合わせて作られたドットフォントを選べます。ドットフォントは線が1ドットずつそろい、輪郭のフォントを64×64に縮めたときのような線の太さのむらが出ません。
+
+- 自動（初めの設定）: 1行の文字はDotGothic16、複数行と「文字を流す」はPixelMplus12で描きます。入らないときは、PixelMplus12、游ゴシックの順に試します。
+- DotGothic16: 16ドットの文字です。横に4字、縦に4行まで入ります。
+- PixelMplus12: 12ドットの文字です。行の間を1ドット空け、横に5字、縦に5行まで入ります。
+- 游ゴシック（なめらか）: 以前の描き方です。「文字サイズ」の大きさで描き、入らなければ小さくします。
+
+ドットフォントは、作られた大きさ（16ドットか12ドット）の整数倍のうち、「文字サイズ」以下でいちばん大きいもので描きます。たとえば「文字サイズ」を32にすると、DotGothic16を2倍の32ドットで描き、「完了」の2字が横いっぱいに入ります。
+
 ## 画面ミラーリング
 
 1. 対応版のESP32-LEDPROファームウェアを導入してから、アプリの「画面ミラーリング」を押します。
@@ -96,6 +105,13 @@ uv run --python 3.12 Tools/align_faces.py "顔1.jpg" "顔2.jpg" "顔3.jpg" --zoo
 uv run Tools/align_faces.py "顔1.jpg" "顔2.jpg" --duration-ms 25 -o face-aligned.json
 uv run Tools/send_animation.py face-aligned.json --port /dev/cu.usbserial-120
 ```
+
+## フォントのライセンス
+
+Windows版に同梱したフォントのライセンスは `Windows/src/fonts` にあります。
+
+- DotGothic16（Copyright 2020 The DotGothic16 Project Authors）: SIL Open Font License 1.1（`DotGothic16-OFL.txt`）。 [DotGothic16](https://github.com/fontworks-fonts/DotGothic16)
+- PixelMplus12（Copyright (C) 2002-2013 M+ FONTS PROJECT、作成は itouhiro）: M+ FONT LICENSE（`PixelMplus-LICENSE_E.txt`、`PixelMplus-LICENSE_J.txt`）。 [PixelMplus](https://github.com/itouhiro/PixelMplus)
 
 ## 受信用プログラム
 

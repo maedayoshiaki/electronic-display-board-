@@ -116,47 +116,183 @@ function wrappedRows(row, width, measure) {
   return lines;
 }
 
-export function textGrid(text, width, height, size, rgb, wrap = false) {
+// Dot fonts are drawn at their design size, where every stroke is one whole LED, and are
+// enlarged only by whole multiples. `gap` is the blank rows between lines. The files and
+// licenses are in src/fonts.
+export const dotFonts = Object.freeze({
+  dot16: { family: 'DotGothic16', file: 'fonts/DotGothic16-Regular.ttf', size: 16, gap: 0 },
+  dot12: { family: 'PixelMplus12', file: 'fonts/PixelMplus12-Regular.ttf', size: 12, gap: 1 },
+});
+// Pixels per dot when a dot font is rasterized before it is reduced to LEDs.
+const dotSupersample = 4;
+const dotPhases = new Map();
+const loadedFonts = new Set();
+let fontLoading;
+
+// Loads the dot fonts once. A font that fails to load falls back to the outline font.
+export function loadDotFonts() {
+  fontLoading ??= Promise.all(Object.entries(dotFonts).map(async ([name, font]) => {
+    try {
+      const face = new FontFace(font.family, `url(${font.file})`);
+      document.fonts.add(await face.load());
+      loadedFonts.add(name);
+    } catch (error) {
+      console.warn(`Could not load ${font.family}`, error);
+    }
+  }));
+  return fontLoading;
+}
+
+export const dotFontLoaded = name => loadedFonts.has(name);
+
+// Draws the rows in one font. Returns the grid, undefined when the text does not fit or
+// leaves no lit pixel, or null when there is nothing to draw.
+function drawText(paragraphs, width, height, font, rowHeight, rgb, wrap, threshold) {
+  const measure = canvas(1, 1).getContext('2d');
+  measure.font = font;
+  const rows = wrap ? paragraphs.flatMap(row => wrappedRows(row, width, measure)) : paragraphs;
+  const metrics = rows.map(row => measure.measureText(row));
+  const widths = metrics.map(metric =>
+    Math.ceil(metric.actualBoundingBoxLeft) + Math.ceil(metric.actualBoundingBoxRight));
+  const visible = widths.map((value, index) => value > 0 ? index : -1).filter(index => index >= 0);
+  if (!visible.length) return null;
+  const top = Math.min(...visible.map(index => index * rowHeight - Math.ceil(metrics[index].actualBoundingBoxAscent)));
+  const bottom = Math.max(...visible.map(index => index * rowHeight + Math.ceil(metrics[index].actualBoundingBoxDescent)));
+  const actualWidth = Math.max(...widths);
+  const actualHeight = bottom - top;
+  if (actualWidth < 1 || actualHeight < 1 || actualWidth > width || actualHeight > height) return undefined;
+  const context = canvas(actualWidth, actualHeight).getContext('2d', { willReadFrequently: true });
+  context.font = font;
+  for (const index of visible) {
+    const x = Math.floor((actualWidth - widths[index]) / 2) + Math.ceil(metrics[index].actualBoundingBoxLeft);
+    context.fillText(rows[index], x, index * rowHeight - top);
+  }
+  const alpha = context.getImageData(0, 0, actualWidth, actualHeight).data;
+  const result = grid(actualWidth, actualHeight);
+  for (let index = 0; index < result.pixels.length; index++) {
+    if (alpha[index * 4 + 3] >= threshold) result.pixels[index] = rgb;
+  }
+  return result.pixels.some(Boolean) ? result : undefined;
+}
+
+// Coverage of each dot cell whose top left corner is at (phaseX, phaseY) on the supersampled canvas.
+function dotCoverage(alpha, canvasWidth, canvasHeight, phaseX, phaseY) {
+  const s = dotSupersample;
+  const columns = Math.floor((canvasWidth - phaseX) / s);
+  const rows = Math.floor((canvasHeight - phaseY) / s);
+  const coverage = new Float32Array(columns * rows);
+  for (let row = 0; row < rows; row++) {
+    for (let column = 0; column < columns; column++) {
+      let sum = 0;
+      for (let y = 0; y < s; y++) {
+        const start = ((phaseY + row * s + y) * canvasWidth + phaseX + column * s) * 4 + 3;
+        for (let x = 0; x < s; x++) sum += alpha[start + x * 4];
+      }
+      coverage[row * columns + column] = sum / (s * s * 255);
+    }
+  }
+  return { coverage, columns, rows };
+}
+
+// Draws text in a dot font so that each of its dots becomes exactly one LED. Chromium places
+// glyphs on whole pixels, which can split a dot between two pixels at the design size, so the
+// text is drawn larger and each dot cell is lit when at least half of it is covered. The cell
+// grid's offset is found once per font, as the one that leaves the fewest half-covered cells.
+function drawDotText(paragraphs, width, height, name, rgb, wrap) {
+  const { family, size, gap } = dotFonts[name];
+  const s = dotSupersample;
+  const font = `400 ${size * s}px "${family}"`;
+  const measure = canvas(1, 1).getContext('2d');
+  measure.font = font;
+  const rows = wrap ? paragraphs.flatMap(row => wrappedRows(row, width * s, measure)) : paragraphs;
+  if (!rows.some(row => row.trim())) return null;
+  const advances = rows.map(row => Math.ceil(measure.measureText(row).width / s));
+  const widest = Math.max(...advances);
+  const lineHeight = size + gap;
+  if (widest > width + 2 || rows.length * lineHeight - gap > height + 2) return undefined;
+  const ascent = Math.ceil(measure.measureText('国Ag').actualBoundingBoxAscent / s);
+  const canvasWidth = (widest + 2) * s;
+  const canvasHeight = (rows.length * lineHeight + 2) * s;
+  const context = canvas(canvasWidth, canvasHeight).getContext('2d', { willReadFrequently: true });
+  context.font = font;
+  rows.forEach((row, index) => {
+    context.fillText(row, (1 + Math.floor((widest - advances[index]) / 2)) * s, (1 + index * lineHeight + ascent) * s);
+  });
+  const alpha = context.getImageData(0, 0, canvasWidth, canvasHeight).data;
+  if (!dotPhases.has(name)) {
+    let best;
+    for (let phaseY = 0; phaseY < s; phaseY++) {
+      for (let phaseX = 0; phaseX < s; phaseX++) {
+        const { coverage } = dotCoverage(alpha, canvasWidth, canvasHeight, phaseX, phaseY);
+        const unclear = coverage.reduce((count, value) => count + (value > 0.2 && value < 0.8 ? 1 : 0), 0);
+        if (!best || unclear < best.unclear) best = { phaseX, phaseY, unclear };
+      }
+    }
+    dotPhases.set(name, best);
+  }
+  const { phaseX, phaseY } = dotPhases.get(name);
+  const { coverage, columns, rows: cellRows } = dotCoverage(alpha, canvasWidth, canvasHeight, phaseX, phaseY);
+  let left = columns, right = -1, top = cellRows, bottom = -1;
+  for (let row = 0; row < cellRows; row++) {
+    for (let column = 0; column < columns; column++) {
+      if (coverage[row * columns + column] < 0.5) continue;
+      left = Math.min(left, column);
+      right = Math.max(right, column);
+      top = Math.min(top, row);
+      bottom = Math.max(bottom, row);
+    }
+  }
+  if (right < 0) return undefined;
+  const result = grid(right - left + 1, bottom - top + 1);
+  if (result.width > width || result.height > height) return undefined;
+  for (let row = top; row <= bottom; row++) {
+    for (let column = left; column <= right; column++) {
+      if (coverage[row * columns + column] >= 0.5) result.pixels[(row - top) * result.width + column - left] = rgb;
+    }
+  }
+  return result;
+}
+
+function enlarge(source, scale) {
+  if (scale === 1) return source;
+  const result = grid(source.width * scale, source.height * scale);
+  for (let y = 0; y < result.height; y++) {
+    for (let x = 0; x < result.width; x++) {
+      result.pixels[y * result.width + x] = source.pixels[Math.floor(y / scale) * source.width + Math.floor(x / scale)];
+    }
+  }
+  return result;
+}
+
+// Renders text no larger than `size` pixels. `font` is 'outline' (Yu Gothic, any size) or a
+// key of dotFonts, which is drawn at its design size times the largest whole factor that fits.
+export function textGrid(text, width, height, size, rgb, wrap = false, font = 'outline') {
   const value = text.trim().slice(0, 256);
   if (!value) return null;
   const paragraphs = value.split(/\r\n|[\r\n\u2028\u2029]/);
-  const measure = canvas(1, 1).getContext('2d');
+  if (Object.hasOwn(dotFonts, font) && dotFontLoaded(font)) {
+    const design = dotFonts[font].size;
+    for (let scale = Math.max(1, Math.floor(size / design)); scale >= 1; scale--) {
+      const drawn = drawDotText(paragraphs, Math.floor(width / scale), Math.floor(height / scale), font, rgb, wrap);
+      if (drawn === null) return null;
+      if (drawn) return enlarge(drawn, scale);
+    }
+    return null;
+  }
   for (let pixels = Math.min(size, wrap ? width : height); pixels >= 1; pixels--) {
-    const font = `700 ${pixels}px "Yu Gothic", Meiryo, "Hiragino Sans", sans-serif`;
-    measure.font = font;
-    const rows = wrap ? paragraphs.flatMap(row => wrappedRows(row, width, measure)) : paragraphs;
-    const metrics = rows.map(row => measure.measureText(row));
-    const widths = metrics.map(metric =>
-      Math.ceil(metric.actualBoundingBoxLeft) + Math.ceil(metric.actualBoundingBoxRight));
-    const visible = widths.map((value, index) => value > 0 ? index : -1).filter(index => index >= 0);
-    if (!visible.length) return null;
-    const rowHeight = Math.ceil(pixels * 1.18);
-    const top = Math.min(...visible.map(index => index * rowHeight - Math.ceil(metrics[index].actualBoundingBoxAscent)));
-    const bottom = Math.max(...visible.map(index => index * rowHeight + Math.ceil(metrics[index].actualBoundingBoxDescent)));
-    const actualWidth = Math.max(...widths);
-    const actualHeight = bottom - top;
-    if (actualWidth < 1 || actualHeight < 1 || actualWidth > width || actualHeight > height) continue;
-    const context = canvas(actualWidth, actualHeight).getContext('2d', { willReadFrequently: true });
-    context.font = font;
-    for (const index of visible) {
-      const x = Math.floor((actualWidth - widths[index]) / 2) + Math.ceil(metrics[index].actualBoundingBoxLeft);
-      context.fillText(rows[index], x, index * rowHeight - top);
-    }
-    const alpha = context.getImageData(0, 0, actualWidth, actualHeight).data;
-    const result = grid(actualWidth, actualHeight);
-    for (let index = 0; index < result.pixels.length; index++) {
-      if (alpha[index * 4 + 3] >= 103) result.pixels[index] = rgb;
-    }
-    if (result.pixels.some(Boolean)) return result;
+    const drawn = drawText(paragraphs, width, height, `700 ${pixels}px "Yu Gothic", Meiryo, "Hiragino Sans", sans-serif`,
+      Math.ceil(pixels * 1.18), rgb, wrap, 103);
+    if (drawn === null) return null;
+    if (drawn) return drawn;
   }
   return null;
 }
 
-export function scrollingText(text, width, height, size, color, speed, direction) {
+export function scrollingText(text, width, height, size, color, speed, direction, font = 'outline') {
   const horizontal = direction === 'left' || direction === 'right';
   const words = horizontal
-    ? textGrid(text.replace(/\r\n|[\r\n\u2028\u2029]/g, ' '), 32_768, height, size, color)
-    : textGrid(text, width, 32_768, size, color, true);
+    ? textGrid(text.replace(/\r\n|[\r\n\u2028\u2029]/g, ' '), 32_768, height, size, color, false, font)
+    : textGrid(text, width, 32_768, size, color, true, font);
   return words ? scrollFrames(words, width, height, speed, direction) : null;
 }
 

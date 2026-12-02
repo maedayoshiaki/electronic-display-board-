@@ -9,7 +9,7 @@ const scheme = 'ledboard';
 const host = 'editor';
 const entry = `${scheme}://${host}/index.html`;
 const assets = new Set(['/index.html', '/style.css', '/editor.mjs', '/model.mjs', '/media.mjs', '/serial.mjs', '/presets.mjs',
-  '/bluetooth.mjs']);
+  '/bluetooth.mjs', '/fonts/DotGothic16-Regular.ttf', '/fonts/PixelMplus12-Regular.ttf']);
 const smokeTest = process.argv.includes('--smoke-test');
 protocol.registerSchemesAsPrivileged([{ scheme, privileges: { standard: true, secure: true } }]);
 
@@ -223,7 +223,16 @@ async function start() {
       if (frames() !== 2) throw new Error('Blink did not append a frame');
       document.querySelector('#undo').click();
       if (frames() !== 1) throw new Error('Undo did not restore the project');
-      const { loadMedia, readMirroredFrame, textGrid } = await import('./media.mjs');
+      const { dotFontLoaded, loadDotFonts, loadMedia, readMirroredFrame, textGrid } = await import('./media.mjs');
+      await loadDotFonts();
+      if (!dotFontLoaded('dot16') || !dotFontLoaded('dot12')) throw new Error('Dot fonts did not load');
+      const dot16 = textGrid('実験中', 64, 64, 20, 0xff0000, false, 'dot16');
+      const dot12 = textGrid('実験中', 64, 64, 20, 0xff0000, false, 'dot12');
+      const double = textGrid('完了', 64, 64, 32, 0xff0000, false, 'dot16');
+      if (dot16?.width !== 46 || dot16.height !== 15 || dot12?.width !== 35 || dot12.height !== 12 ||
+          double?.width !== 58 || double.height !== 30) {
+        throw new Error('Dot fonts did not render on whole LEDs');
+      }
       const text = textGrid('AB\\nCD', 64, 64, 16, 0xff0000);
       const oneLine = textGrid('ABCD', 64, 64, 16, 0xff0000);
       if (!text || !oneLine || text.height <= oneLine.height) throw new Error('Multiline text did not render');

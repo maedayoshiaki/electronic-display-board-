@@ -2,7 +2,9 @@ import {
   amber, applyPixelEdits, decodeProject, drawLine, encodeProject, frame, frameIndexAt, grid,
   maxDuration, maxFrames, minDuration, resizeGrid, rgbTestFrame, squareSelection, stampGrid, validInteger, validSize,
 } from './model.mjs';
-import { loadImage, loadMedia, paintGrid, readMirroredFrame, renderFace, scrollingText, textGrid } from './media.mjs';
+import {
+  loadDotFonts, loadImage, loadMedia, paintGrid, readMirroredFrame, renderFace, scrollingText, textGrid,
+} from './media.mjs';
 import { readPresets, savePreset } from './presets.mjs';
 import { disconnectBoard, isConnected, requestBoard, withBluetooth } from './bluetooth.mjs';
 import {
@@ -45,6 +47,25 @@ let lastPanelPort;
 let movieImport;
 let faceBusy = false;
 let previousFaceZoom;
+await loadDotFonts();
+
+// Fonts tried in order. In the automatic choice, one line uses DotGothic16 and several lines
+// or scrolling text use PixelMplus12; text that does not fit falls back to the next font.
+function textFonts(kind, text) {
+  const chosen = $('text-font')?.value ?? 'auto';
+  if (chosen !== 'auto') return [chosen];
+  const multiline = /[\r\n\u2028\u2029]/.test(text.trim());
+  return kind === 'scroll' || multiline ? ['dot12', 'outline'] : ['dot16', 'dot12', 'outline'];
+}
+
+function fittedText(kind, text, width, height, size, rgb, wrap = false) {
+  for (const font of textFonts(kind, text)) {
+    const words = textGrid(text, width, height, size, rgb, wrap, font);
+    if (words) return words;
+  }
+  return null;
+}
+
 let state = { frames: [frame(experiment(64, 64))], selected: 0 };
 
 const current = () => state.frames[state.selected];
@@ -55,7 +76,7 @@ function experiment(width, height) {
 
 function centeredMessage(message, width, height, color) {
   const target = grid(width, height);
-  const text = textGrid(message, Math.max(1, width - 8), Math.max(1, height - 2), 32, color);
+  const text = fittedText('place', message, Math.max(1, width - 8), Math.max(1, height - 2), 32, color);
   return text ? centerStamp(target, text) : target;
 }
 
@@ -320,7 +341,7 @@ matrix.addEventListener('lostpointercapture', finishDrag);
 function addText(center) {
   const { width, height } = current().grid;
   const value = Number($('text-size').value);
-  const words = textGrid($('words').value, width, height, validInteger(value, 4, 96) ? value : 20, color);
+  const words = fittedText('place', $('words').value, width, height, validInteger(value, 4, 96) ? value : 20, color);
   if (!words) {
     report('このグリッドに表示できる文字列を入力してください。', true);
     return;
@@ -465,9 +486,13 @@ $('place-text').onclick = () => addText(false);
 let scrolled;
 function scrollText(settings) {
   const speed = Number($('scroll-speed').value);
-  const frames = scrollingText(
-    settings.words, settings.width, settings.height, settings.size, settings.color, speed, settings.direction,
-  );
+  let frames = null;
+  for (const font of textFonts('scroll', settings.words)) {
+    frames = scrollingText(
+      settings.words, settings.width, settings.height, settings.size, settings.color, speed, settings.direction, font,
+    );
+    if (frames) break;
+  }
   if (!frames) {
     report('流す文字を描画できませんでした。文字やサイズを調整してください。', true);
     return;
@@ -590,6 +615,9 @@ for (const [index, button] of presetButtons.entries()) {
 
 const usbDialog = $('usb-dialog');
 const colorOrder = $('color-order');
+const savedFont = localStorage.getItem('text-font');
+if ([...$('text-font').options].some(option => option.value === savedFont)) $('text-font').value = savedFont;
+$('text-font').onchange = () => localStorage.setItem('text-font', $('text-font').value);
 const savedOrder = localStorage.getItem('panel-color-order');
 if ([...colorOrder.options].some(option => option.value === savedOrder)) colorOrder.value = savedOrder;
 colorOrder.onchange = () => localStorage.setItem('panel-color-order', colorOrder.value);
