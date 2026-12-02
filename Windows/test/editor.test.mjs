@@ -401,6 +401,9 @@ test('streams a packed screen frame and stops without saving to flash', async ()
     },
     async readLine() { return `LED64/3 ${reply}`; },
   };
-  await sendMirror(link, 64, 'RGB', () => screen, controller.signal, () => controller.abort());
+  const shown = [];
+  await sendMirror(link, 64, 'RGB', () => screen, controller.signal, () => controller.abort(), time => shown.push(time));
   assert.deepEqual(sequence, ['PING', 'START', 'FRAME', 'STOP']);
+  assert.equal(shown.length, 1);
+  assert.equal(typeof shown[0], 'number');
 });

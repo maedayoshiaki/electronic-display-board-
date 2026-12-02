@@ -6,7 +6,7 @@ import { loadImage, loadMedia, paintGrid, readMirroredFrame, renderFace, scrolli
 import { readPresets, savePreset } from './presets.mjs';
 import { disconnectBoard, isConnected, requestBoard, withBluetooth } from './bluetooth.mjs';
 import {
-  deletePreset, fitName, listPresets, mirrorPanel, presetNameBytes, presetSlots, renamePreset, sendFrames,
+  deletePreset, fitName, listPresets, presetNameBytes, presetSlots, renamePreset, sendFrames, sendMirror,
   sendPreset, showPreset, withPort,
 } from './serial.mjs';
 
@@ -1114,10 +1114,13 @@ $('mirror').onclick = async () => {
   mirrorControl = controller;
   updateActions(current().grid.width, current().grid.height);
   let stream;
+  let target;
   const video = document.createElement('video');
   video.muted = true;
+  const kind = transport;
   try {
-    const port = await navigator.serial.requestPort();
+    // The chooser's confirm button also asks for the screen to share (see confirm-usb).
+    target = await chooseTarget(kind, false);
     if (!captureRequest) return;
     stream = await captureRequest;
     controller.signal.throwIfAborted();
@@ -1128,16 +1131,31 @@ $('mirror').onclick = async () => {
     const region = await selectMirrorCrop(video, controller.signal);
     controller.signal.throwIfAborted();
     report('掲示板と接続中…');
-    await mirrorPanel(port, Number($('brightness').value), colorOrder.value,
+    const via = kind === 'usb' ? 'USB' : 'Bluetooth';
+    let since;
+    let shown = 0;
+    // Shows the frame rate the board confirmed, averaged over about two seconds.
+    const countFrame = now => {
+      since ??= now;
+      shown++;
+      if (now - since < 2000) return;
+      report(`画面を掲示板にミラーリング中（${via}、毎秒${(shown * 1000 / (now - since)).toFixed(1)}フレーム）`);
+      since = now;
+      shown = 0;
+    };
+    await target.run(link => sendMirror(link, Number($('brightness').value), colorOrder.value,
       () => readMirroredFrame(video, region), controller.signal, () => {
-        lastPanelPort = port;
-        report('画面を掲示板にミラーリング中');
-      });
+        report(`画面を掲示板にミラーリング中（${via}）`);
+      }, countFrame));
+    target.keep();
     report('画面ミラーリングを終了しました');
   } catch (error) {
     if (['NotFoundError', 'NotAllowedError', 'AbortError'].includes(error.name) || controller.signal.aborted) {
       report('画面ミラーリングを終了しました');
-    } else report(error.message, true);
+    } else {
+      target?.drop(error);
+      report(error.message, true);
+    }
   } finally {
     video.srcObject = null;
     if (stream) for (const track of stream.getTracks()) track.stop();

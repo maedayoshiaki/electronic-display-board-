@@ -407,7 +407,8 @@ export function packMirrorPixels(grid, order = 'RGB') {
   return encoded.length < pixels.length ? Uint8Array.from(encoded) : pixels;
 }
 
-export async function sendMirror(link, brightness, order, readFrame, signal, onReady) {
+// Streams the shared screen until `signal` aborts. `onShown` gets the time of each shown frame.
+export async function sendMirror(link, brightness, order, readFrame, signal, onReady, onShown = () => {}) {
   if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
   checkBrightness(brightness);
   const exchange = await connect(link, 'LED64/3');
@@ -420,6 +421,7 @@ export async function sendMirror(link, brightness, order, readFrame, signal, onR
       const pixels = packMirrorPixels(grid, order);
       const crc = checksum(pixels);
       await exchange(`FRAME ${pixels.length} ${crc}`, `SHOWN ${crc}`, pixels);
+      onShown(performance.now());
       if (onReady) {
         onReady();
         onReady = undefined;
