@@ -785,6 +785,10 @@ function forgetBluetooth(device = bluetoothDevice) {
   if (bluetoothDevice === device) bluetoothDevice = undefined;
 }
 
+// Close the Bluetooth link when the editor closes, so Windows does not keep the board
+// connected and the board advertises again for the next search.
+window.addEventListener('pagehide', () => disconnectBoard(bluetoothDevice));
+
 async function chooseTarget(kind, reuse) {
   if (kind === 'usb') {
     let port = reuse ? lastPanelPort : undefined;

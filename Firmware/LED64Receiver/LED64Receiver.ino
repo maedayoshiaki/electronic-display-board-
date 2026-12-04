@@ -62,6 +62,11 @@ constexpr int kPreviousButtonPin = 0;
 constexpr unsigned long kDebounceMs = 40;
 constexpr size_t kBleBufferBytes = 4096;
 constexpr TickType_t kBleWriteWait = pdMS_TO_TICKS(3000);
+// The board checks Bluetooth once a second. Advertising that stopped without a connection
+// starts again, and a connection that sends nothing for two minutes is closed so that
+// another PC, or the same PC after the editor closed, can find the board again.
+constexpr unsigned long kBleCheckMs = 1000;
+constexpr unsigned long kBleIdleMs = 120000;
 constexpr char kServiceUUID[] = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
 constexpr char kReceiveUUID[] = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
 constexpr char kTransmitUUID[] = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
@@ -150,6 +155,11 @@ StreamBufferHandle_t bleReceived = nullptr;
 volatile bool bleConnected = false;
 volatile bool bleDisconnected = false;
 volatile uint16_t bleConnection = 0;
+volatile unsigned long bleActivity = 0;
+volatile int bleDisconnectReason = 0;
+unsigned long bleChecked = 0;
+unsigned int bleAdvertisingRestarts = 0;
+unsigned int bleIdleDisconnects = 0;
 
 bool validBrightness(unsigned int level) { return level >= kMinBrightness && level <= kMaxBrightness; }
 
@@ -807,11 +817,17 @@ void handleAnimationCommand() {
   }
 }
 
+void replyBluetoothState();
+
 void handlePresetCommand() {
   if (strcmp(command, "LED64/4 PING") == 0) {
     if (!panelReady) reply("LED64/4 ERROR PANEL");
     else if (!presetReady) reply("LED64/4 ERROR STORAGE");
     else reply("LED64/4 READY 64 64 %d %d", kPresetCount, activeView);
+    return;
+  }
+  if (strcmp(command, "LED64/4 BLE") == 0) {
+    replyBluetoothState();
     return;
   }
   if (!panelReady) {
@@ -1141,10 +1157,12 @@ void pollButtons() {
 class ServerEvents : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer*, NimBLEConnInfo& connection) override {
     bleConnection = connection.getConnHandle();
+    bleActivity = millis();
     bleConnected = true;
   }
 
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
+    bleDisconnectReason = reason;
     bleConnected = false;
     bleDisconnected = true;
   }
@@ -1153,6 +1171,7 @@ class ServerEvents : public NimBLEServerCallbacks {
 class ReceiveEvents : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo&) override {
     const NimBLEAttValue& value = characteristic->getValue();
+    bleActivity = millis();
     // Waiting here holds back the Bluetooth stack, which in turn slows the sender down.
     if (value.length() > 0) xStreamBufferSend(bleReceived, value.data(), value.length(), kBleWriteWait);
   }
@@ -1180,6 +1199,41 @@ void startBluetooth() {
   advertising->addServiceUUID(kServiceUUID);
   advertising->enableScanResponse(true);
   advertising->start();
+}
+
+bool bleTransferActive() {
+  return (receiving != Reception::none && receivingSource == Source::ble) ||
+         (draft && draftSource == Source::ble) || (liveActive && liveSource == Source::ble);
+}
+
+// Restarts advertising that stopped while nothing is connected, and closes an idle connection.
+void maintainBluetooth() {
+  if (bleServer == nullptr || millis() - bleChecked < kBleCheckMs) return;
+  bleChecked = millis();
+  NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+  if (bleServer->getConnectedCount() == 0) {
+    if (bleConnected) {
+      bleConnected = false;
+      bleDisconnected = true;
+    }
+    if (!advertising->isAdvertising() && advertising->start()) ++bleAdvertisingRestarts;
+  } else if (millis() - bleActivity > kBleIdleMs && !bleTransferActive()) {
+    bleActivity = millis();
+    ++bleIdleDisconnects;
+    bleServer->disconnect(bleConnection);
+  }
+}
+
+// Reports the Bluetooth state, so a board that cannot be found can be checked over USB.
+void replyBluetoothState() {
+  if (bleServer == nullptr) {
+    reply("LED64/4 BLE OFF");
+    return;
+  }
+  const unsigned int connections = bleServer->getConnectedCount();
+  reply("LED64/4 BLE %u %d %lu %u %u %d", connections, NimBLEDevice::getAdvertising()->isAdvertising() ? 1 : 0,
+        connections ? (millis() - bleActivity) / 1000 : 0, bleAdvertisingRestarts, bleIdleDisconnects,
+        bleDisconnectReason);
 }
 
 void loadSettings() {
@@ -1257,6 +1311,7 @@ void loop() {
     if (liveActive && liveSource == Source::ble) stopLive();
     if (bleReceived != nullptr) xStreamBufferReset(bleReceived);
   }
+  maintainBluetooth();
   pollButtons();
   if (playing && preparedFrameMilliseconds == 0 && !prepareNextFrame()) playing.close();
   if (playing && esp_timer_get_time() >= nextFrameTimeUs && !showPreparedFrame(nextFrameTimeUs)) playing.close();
