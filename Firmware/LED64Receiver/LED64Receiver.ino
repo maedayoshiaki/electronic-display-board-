@@ -50,6 +50,10 @@ constexpr uint8_t kAnimationMagic[] = {'L', 'E', 'D', '2'};
 constexpr int kPresetCount = 8;
 constexpr size_t kMaxNameBytes = 48;
 constexpr size_t kCommandBytes = 192;
+// READ sends a preset file back in blocks. Each DATA line carries 96 bytes as 128 base64
+// characters, so it fits in a reply line.
+constexpr size_t kReadLineBytes = 96;
+constexpr size_t kReadBlockBytes = kReadLineBytes * 16;
 constexpr int kNormalView = 0;
 // ESP32-LEDPRO switches: SW3 is GPIO35 and SW1 (LOAD) is GPIO0. Both have external
 // pull-up resistors and read low while pressed.
@@ -188,7 +192,11 @@ void bleSend(const char* text, size_t length) {
   if (chunk > 180) chunk = 180;
   for (size_t offset = 0; offset < length; offset += chunk) {
     const size_t count = min(chunk, length - offset);
-    bleTransmit->notify(reinterpret_cast<const uint8_t*>(text + offset), count, bleConnection);
+    // READ sends many lines at once. When the stack has no buffer left, wait instead of dropping a line.
+    for (int attempt = 0; attempt < 100 && bleConnected; ++attempt) {
+      if (bleTransmit->notify(reinterpret_cast<const uint8_t*>(text + offset), count, bleConnection)) break;
+      delay(2);
+    }
   }
 }
 
@@ -553,6 +561,50 @@ void encodeHex(const uint8_t* bytes, size_t length, char* hex) {
   for (size_t index = 0; index < length; ++index) sprintf(hex + index * 2, "%02X", bytes[index]);
 }
 
+void encodeBase64(const uint8_t* bytes, size_t length, char* text) {
+  static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t written = 0;
+  for (size_t index = 0; index < length; index += 3) {
+    const uint32_t value = bytes[index] << 16 | (index + 1 < length ? bytes[index + 1] << 8 : 0) |
+                           (index + 2 < length ? bytes[index + 2] : 0);
+    text[written++] = digits[value >> 18 & 63];
+    text[written++] = digits[value >> 12 & 63];
+    text[written++] = index + 1 < length ? digits[value >> 6 & 63] : '=';
+    text[written++] = index + 2 < length ? digits[value & 63] : '=';
+  }
+  text[written] = '\0';
+}
+
+// Sends up to kReadBlockBytes of a preset file from `offset` as DATA lines, then
+// "PART <slot> <offset> <length> <CRC-32 of the block> <file size>".
+void sendPresetBlock(int slot, unsigned long offset) {
+  static uint8_t block[kReadBlockBytes];
+  char path[16];
+  presetPath(path, slot, "bin");
+  File file = presetStorage.open(path, FILE_READ);
+  if (!file) {
+    reply("LED64/4 ERROR STORAGE");
+    return;
+  }
+  const size_t size = file.size();
+  if (offset > size) {
+    reply("LED64/4 ERROR COMMAND");
+    return;
+  }
+  const size_t length = min(kReadBlockBytes, size - static_cast<size_t>(offset));
+  if (!file.seek(offset) || file.read(block, length) != length) {
+    reply("LED64/4 ERROR STORAGE");
+    return;
+  }
+  char text[kReadLineBytes / 3 * 4 + 1];
+  for (size_t position = 0; position < length; position += kReadLineBytes) {
+    encodeBase64(block + position, min(kReadLineBytes, length - position), text);
+    reply("LED64/4 DATA %s", text);
+  }
+  reply("LED64/4 PART %d %lu %u %08lX %u", slot, offset, static_cast<unsigned int>(length),
+        static_cast<unsigned long>(checksum(block, length)), static_cast<unsigned int>(size));
+}
+
 void discardDraft() {
   draft.close();
   if (draftSlot == 0) {
@@ -773,6 +825,7 @@ void handlePresetCommand() {
 
   int slot = 0;
   unsigned long crc = 0;
+  unsigned long offset = 0;
   unsigned int count, requestedBrightness, requestedSwap, bits = 16;
   uint8_t format = kRgb565;
   char name[kMaxNameBytes * 2 + 8];
@@ -802,6 +855,10 @@ void handlePresetCommand() {
     if (slot == 0) reply("LED64/4 ERROR EMPTY");
     else if (showView(slot)) reply("LED64/4 SHOWING %d", slot);
     else reply("LED64/4 ERROR STORAGE");
+  } else if (sscanf(command, "LED64/4 READ %d %lu %c", &slot, &offset, &extra) == 2) {
+    if (!validSlot(slot)) reply("LED64/4 ERROR SLOT");
+    else if (!presetExists(slot)) reply("LED64/4 ERROR EMPTY");
+    else sendPresetBlock(slot, offset);
   } else if (sscanf(command, "LED64/4 DELETE %d %c", &slot, &extra) == 1) {
     if (!validSlot(slot)) {
       reply("LED64/4 ERROR SLOT");
