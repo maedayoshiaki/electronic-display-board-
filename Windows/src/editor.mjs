@@ -916,7 +916,7 @@ function renderBoardPresets() {
     const actions = document.createElement('td');
     actions.append(
       button('今の表示を登録', busy || width !== 64 || height !== 64, () => registerBoardPreset(slot)),
-      button('編集に取り込む', busy || !preset, () => importBoardPreset(slot)),
+      button('取り込んで編集', busy || !preset, () => importBoardPreset(slot)),
       button('表示', busy || !preset, () => showBoardPreset(slot)),
       button('名前を変える', busy || !preset, () => renameBoardPreset(slot)),
       button('削除', busy || !preset, () => deleteBoardPreset(slot)),
@@ -1001,7 +1001,7 @@ async function confirmOverwrite(slot) {
   const answer = await ask({
     title: 'プリセットを上書き', confirm: '上書き',
     message: `${presetLabel(slot)}（${presetContents(preset)}）が登録されています。` +
-      '今の表示で上書きすると、元の内容は戻せません。先に「編集に取り込む」でPCに読み込めば、編集して登録し直せます。',
+      '今の表示で上書きすると、元の内容は戻せません。先に「取り込んで編集」でPCに読み込めば、編集して登録し直せます。',
   });
   if (answer === null) report(`${presetLabel(slot)}への登録を取りやめました`);
   return answer !== null;
